@@ -1,0 +1,29 @@
+# Keil 编译输出与中间产物
+Output/
+Listings/
+*.o
+*.d
+*.crf
+*.axf
+*.bin
+*.hex
+*.map
+*.htm
+*.dep
+*.lnp
+*.sct
+*.Bak
+*.uvguix.*
+Build.log
+*.log
+*.lock
+
+# 编辑器与临时文件
+.vscode/
+.u8_right_tmp.png
+Thumbs.db
+.DS_Store
+
+# Python 缓存
+__pycache__/
+*.pyc
