@@ -1,6 +1,8 @@
+#include <stddef.h>   /* NULL：外挂 Flash 动画资源未就绪时的空描述符返回。 */
 #include "ui_assets.h"
-#include "ui_indexed_assets.h"
+#include "ui_draw.h"
 #include "ui_boot_logo.h"
+#include "ui_lang_cn_assets.h"
 
 /* 可打印 ASCII 共 95 个字符。每列仅使用低 7 位，bit0 为最上行，
  * 从左到右存放 5 列；全部数据为 static const，链接后放入 Flash。 */
@@ -122,19 +124,16 @@ const uint8_t *UI_AssetGetGlyph(char c)
 }
 
 /**
- * @brief  查询指定编号的吉祥物动画帧。
- * @param  frame 0~5，对应转换脚本生成的 MASCOT_00~MASCOT_05。
- * @retval 指向只读图片描述符的指针；frame 越界时回退到第 0 帧。
- * @note   返回描述符包含 48x40 的 4 位索引数据及 16 色 RGB565 调色板。
+ * @brief  查询指定编号的吉祥物动画帧（外挂 Flash 接入桩）。
+ * @param  frame 0~5，动画帧序号。
+ * @retval 当前返回 NULL；外挂 P25Q64 动画资源接入后返回对应帧描述符。
+ * @note   六帧 48x40 4bit 资源已从内部 Flash 删除以腾出约 6KB 空间，
+ *         最终由外挂 P25Q64 提供；绘图层对 NULL 安全返回，页面不显示心宝。
  */
 const UI_IndexedImage *UI_AssetGetMascot(uint8_t frame)
 {
-  if (frame >= UI_ASSET_MASCOT_FRAME_COUNT)
-  {
-    frame = 0U;
-  }
-  /* 六帧数据由脚本生成并按 MASCOT_00~MASCOT_05 顺序放入内部 Flash。 */
-  return &g_ui_indexed_assets[UI_IMG_MASCOT_00 + frame];
+  (void)frame;
+  return NULL;
 }
 
 /**
@@ -146,4 +145,245 @@ const UI_IndexedImage *UI_AssetGetMascot(uint8_t frame)
 const UI_IndexedImage *UI_AssetGetBootLogo(void)
 {
   return &g_ui_boot_logo_assets[UI_IMG_BOOT_LOGO];
+}
+
+/* 充电主页黄色闪电：从分组21设计稿 12x16 裁切二值化，4 位索引打包。 */
+static const uint8_t s_charge_bolt_rows[UI_ASSET_CHARGE_BOLT_HEIGHT][UI_ASSET_CHARGE_BOLT_STRIDE] =
+{
+  0x00,0x00,0x00,0x00,0x22,0x00,
+  0x00,0x00,0x00,0x02,0x22,0x00,
+  0x00,0x00,0x00,0x22,0x20,0x00,
+  0x00,0x00,0x02,0x22,0x20,0x00,
+  0x00,0x00,0x22,0x22,0x20,0x00,
+  0x00,0x02,0x22,0x22,0x00,0x00,
+  0x00,0x22,0x22,0x22,0x00,0x00,
+  0x02,0x22,0x22,0x22,0x22,0x22,
+  0x22,0x22,0x22,0x22,0x22,0x22,
+  0x02,0x22,0x22,0x22,0x22,0x22,
+  0x00,0x00,0x02,0x22,0x22,0x20,
+  0x00,0x00,0x22,0x22,0x22,0x00,
+  0x00,0x00,0x22,0x22,0x20,0x00,
+  0x00,0x00,0x22,0x22,0x00,0x00,
+  0x00,0x02,0x22,0x00,0x00,0x00,
+  0x00,0x02,0x20,0x00,0x00,0x00
+};
+
+/* 充电主页白色描边小火箭：从分组21设计稿 16x16 裁切二值化，4 位索引打包。 */
+static const uint8_t s_charge_rocket_rows[UI_ASSET_CHARGE_ROCKET_HEIGHT][UI_ASSET_CHARGE_ROCKET_STRIDE] =
+{
+  0x00,0x00,0x00,0x00,0x00,0x00,0x11,0x11,
+  0x00,0x00,0x00,0x00,0x01,0x11,0x00,0x01,
+  0x00,0x00,0x00,0x00,0x10,0x00,0x00,0x01,
+  0x00,0x00,0x00,0x01,0x00,0x01,0x10,0x01,
+  0x00,0x00,0x00,0x10,0x00,0x10,0x10,0x01,
+  0x01,0x11,0x11,0x00,0x00,0x11,0x10,0x10,
+  0x01,0x00,0x10,0x00,0x00,0x00,0x00,0x10,
+  0x10,0x01,0x00,0x00,0x00,0x00,0x01,0x00,
+  0x10,0x11,0x00,0x00,0x00,0x00,0x01,0x00,
+  0x11,0x01,0x00,0x00,0x00,0x00,0x10,0x00,
+  0x00,0x00,0x10,0x00,0x00,0x01,0x00,0x00,
+  0x00,0x10,0x01,0x00,0x01,0x10,0x00,0x00,
+  0x01,0x10,0x00,0x11,0x10,0x10,0x00,0x00,
+  0x01,0x00,0x10,0x01,0x00,0x00,0x00,0x00,
+  0x01,0x01,0x00,0x01,0x01,0x10,0x00,0x00,
+  0x00,0x00,0x00,0x01,0x10,0x00,0x00,0x00
+};
+
+/* 充电主页小图标调色板：索引 0 透明，索引 1 纯白（火箭），索引 2 黄色（闪电）。 */
+static const uint16_t s_charge_icon_palette[3] =
+{
+  0x0000U,   /* 索引 0：透明，由绘图层替换为背景色。 */
+  0xFFFFU,   /* 索引 1：纯白笔画。 */
+  0xFFE0U    /* 索引 2：黄色闪电（近似 #FFD34D）。 */
+};
+
+static const UI_IndexedImage s_charge_bolt =
+{
+  UI_ASSET_CHARGE_BOLT_WIDTH,
+  UI_ASSET_CHARGE_BOLT_HEIGHT,
+  UI_ASSET_CHARGE_BOLT_STRIDE,
+  0U,
+  (const char *)s_charge_bolt_rows,
+  s_charge_icon_palette
+};
+
+static const UI_IndexedImage s_charge_rocket =
+{
+  UI_ASSET_CHARGE_ROCKET_WIDTH,
+  UI_ASSET_CHARGE_ROCKET_HEIGHT,
+  UI_ASSET_CHARGE_ROCKET_STRIDE,
+  0U,
+  (const char *)s_charge_rocket_rows,
+  s_charge_icon_palette
+};
+
+const UI_IndexedImage *UI_AssetGetChargeBolt(void)
+{
+  return &s_charge_bolt;
+}
+
+const UI_IndexedImage *UI_AssetGetChargeRocket(void)
+{
+  return &s_charge_rocket;
+}
+
+/* ======================== UI 文案语言包 ========================
+ * 中英两套资源同时编入内部 Flash：英文为 5x7 ASCII 简短意译，
+ * 中文为按槽位尺寸生成的 1 位二值点阵位图。上电默认语言由 UI_LANGUAGE 宏决定，
+ * 运行时通过 UI_LanguageSet() 在中文/English 之间切换，所有 UI_LangDraw*() 自动跟随。
+ */
+static uint8_t s_current_language = UI_LANGUAGE; /* 当前生效的界面语言，UI_LANG_EN 或 UI_LANG_CN。 */
+
+static const char *const s_lang_en[UI_LANG_COUNT] =
+{
+  "SMART CHARGE",  /* 智能充电 */
+  "DOUBLE SELECT", /* 双击选择 */
+  "HOLD 2S TO SET",/* 长按两秒进入设置 */
+  "OVER TEMP",     /* 温度过高保护 */
+  "WARNING",       /* 警告 */
+  "CRITICAL",      /* 严重 */
+  "TIME",          /* 充电时长 */
+  "MIN",           /* 分钟（大写与 TIME 同字高、同基线） */
+  "NONE",          /* 无 */
+  "TOTAL",         /* 总功率（简短意译） */
+  "ECO",           /* 护机（模式页第一行） */
+  "SMART",         /* 智能（模式页第一行） */
+  "TURBO",         /* 性能（模式页第一行） */
+  "MODE",          /* 模式（模式页第二行） */
+  "CHARGE MODE",   /* 充电模式（设置主页第一项） */
+  "LANGUAGE",      /* 语言切换（设置主页第二项） */
+  ""               /* 中文（语言子页固定标签，不经英文表上屏） */
+};
+
+static const char *const s_lang_cn[UI_LANG_COUNT] =
+{
+  "\xE6\x99\xBA\xE8\x83\xBD\xE5\x85\x85\xE7\x94\xB5",                                   /* 智能充电 */
+  "\xE5\x8F\x8C\xE5\x87\xBB\xE9\x80\x89\xE6\x8B\xA9",                                   /* 双击选择 */
+  "\xE9\x95\xBF\xE6\x8C\x89\xE4\xB8\xA4\xE7\xA7\x92\xE8\xBF\x9B\xE5\x85\xA5\xE8\xAE\xBE\xE7\xBD\xAE", /* 长按两秒进入设置 */
+  "\xE6\xB8\xA9\xE5\xBA\xA6\xE8\xBF\x87\xE9\xAB\x98\xE4\xBF\x9D\xE6\x8A\xA4",           /* 温度过高保护 */
+  "\xE8\xAD\xA6\xE5\x91\x8A",                                                           /* 警告 */
+  "\xE4\xB8\xA5\xE9\x87\x8D",                                                           /* 严重 */
+  "\xE5\x85\x85\xE7\x94\xB5\xE6\x97\xB6\xE9\x95\xBF",                                   /* 充电时长 */
+  "\xE5\x88\x86\xE9\x92\x9F",                                                           /* 分钟 */
+  "\xE6\x97\xA0",                                                                       /* 无 */
+  "\xE6\x80\xBB\xE5\x8A\x9F\xE7\x8E\x87",                                               /* 总功率 */
+  "\xE6\x8A\xA4\xE6\x9C\xBA",                                                           /* 护机 */
+  "\xE6\x99\xBA\xE8\x83\xBD",                                                           /* 智能 */
+  "\xE6\x80\xA7\xE8\x83\xBD",                                                           /* 性能 */
+  "\xE6\xA8\xA1\xE5\xBC\x8F",                                                           /* 模式 */
+  "\xE5\x85\x85\xE7\x94\xB5\xE6\xA8\xA1\xE5\xBC\x8F",                                   /* 充电模式 */
+  "\xE8\xAF\xAD\xE8\xA8\x80\xE5\x88\x87\xE6\x8D\xA2",                                   /* 语言切换 */
+  "\xE4\xB8\xAD\xE6\x96\x87"                                                            /* 中文 */
+};
+
+/* 中文位图表与 UI_LangId 一一对应，全部为 1 位二值位图。 */
+static const UI_IndexedImage *const s_lang_cn_images[UI_LANG_COUNT] =
+{
+  &s_lang_cn_CHARGE_TITLE,
+  &s_lang_cn_MODE_HINT,
+  &s_lang_cn_GEAR_HINT,
+  &s_lang_cn_OVERTEMP_TITLE,
+  &s_lang_cn_OVERTEMP_WARNING,
+  &s_lang_cn_OVERTEMP_CRITICAL,
+  &s_lang_cn_DETAIL_TIME,
+  &s_lang_cn_DETAIL_MINUTE,
+  &s_lang_cn_DETAIL_NONE,
+  &s_lang_cn_TOTAL,
+  &s_lang_cn_MODE_CARE_L1,
+  &s_lang_cn_MODE_SMART_L1,
+  &s_lang_cn_MODE_PERF_L1,
+  &s_lang_cn_MODE_LINE2,
+  &s_lang_cn_SETTINGS_CHARGE_MODE,
+  &s_lang_cn_SETTINGS_LANGUAGE,
+  &s_lang_cn_SETTINGS_LANG_CN
+};
+
+uint8_t UI_LanguageGet(void)
+{
+  return s_current_language;
+}
+
+void UI_LanguageSet(uint8_t language)
+{
+  if ((language == UI_LANG_EN) || (language == UI_LANG_CN))
+  {
+    s_current_language = language;
+  }
+}
+
+const char *UI_LangText(UI_LangId id)
+{
+  /* 越界编号不访问查找表，统一返回空串。 */
+  if (id >= UI_LANG_COUNT) return "";
+
+  return (s_current_language == UI_LANG_CN) ? s_lang_cn[id] : s_lang_en[id];
+}
+
+/** 取当前语言该文案对应的 1bit 位图；英文仅标题与模式页有专用同字体点阵，其余返回 NULL。 */
+static const UI_IndexedImage *UI_LangBitmap(UI_LangId id)
+{
+  if (s_current_language == UI_LANG_CN) return s_lang_cn_images[id];
+
+  switch (id)
+  {
+    case UI_LANG_CHARGE_TITLE:   return &s_ui_en_CHARGE_TITLE;
+    case UI_LANG_MODE_HINT:      return &s_ui_en_MODE_HINT;
+    case UI_LANG_MODE_CARE_L1:   return &s_ui_en_MODE_CARE_L1;
+    case UI_LANG_MODE_SMART_L1:  return &s_ui_en_MODE_SMART_L1;
+    case UI_LANG_MODE_PERF_L1:   return &s_ui_en_MODE_PERF_L1;
+    case UI_LANG_MODE_LINE2:     return &s_ui_en_MODE_LINE2;
+    default:                     return NULL;
+  }
+}
+
+uint16_t UI_LangWidth(UI_LangId id, uint8_t scale, uint8_t scale_div)
+{
+  const UI_IndexedImage *image;
+  if (id >= UI_LANG_COUNT) return 0U;
+
+  image = UI_LangBitmap(id);
+  if (image != NULL) return image->width;
+  return UI_TextWidthEx(s_lang_en[id], scale, scale_div);
+}
+
+uint16_t UI_LangHeight(UI_LangId id, uint8_t scale, uint8_t scale_div)
+{
+  const UI_IndexedImage *image;
+  if (id >= UI_LANG_COUNT) return 0U;
+
+  image = UI_LangBitmap(id);
+  if (image != NULL) return image->height;
+  if ((scale == 0U) || (scale_div == 0U)) return 0U;
+  return (uint16_t)((UI_ASSET_GLYPH_HEIGHT * scale) / scale_div);
+}
+
+uint8_t UI_LangDraw(UI_LangId id, int16_t x, int16_t y,
+                    uint8_t scale, uint8_t scale_div, uint16_t foreground)
+{
+  const UI_IndexedImage *image;
+  if (id >= UI_LANG_COUNT) return 1U;
+
+  image = UI_LangBitmap(id);
+  if (image != NULL)
+  {
+    return UI_DrawBitmapScaledGradientTint(image, x, y,
+                                           image->width, image->height, foreground);
+  }
+  return UI_DrawTextGradientEx(x, y, s_lang_en[id], scale, scale_div, foreground);
+}
+
+uint8_t UI_LangDrawCentered(UI_LangId id, int16_t center_x, int16_t y,
+                            uint8_t scale, uint8_t scale_div, uint16_t foreground)
+{
+  uint16_t width = UI_LangWidth(id, scale, scale_div);
+  return UI_LangDraw(id, (int16_t)(center_x - (width / 2U)), y,
+                     scale, scale_div, foreground);
+}
+
+uint8_t UI_LangDrawRight(UI_LangId id, int16_t right_x, int16_t y,
+                         uint8_t scale, uint8_t scale_div, uint16_t foreground)
+{
+  uint16_t width = UI_LangWidth(id, scale, scale_div);
+  return UI_LangDraw(id, (int16_t)(right_x - width), y,
+                     scale, scale_div, foreground);
 }

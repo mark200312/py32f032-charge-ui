@@ -19,12 +19,15 @@ extern "C" {
 #define UI_COLOR_PANEL     UI_COLOR_HEX(0x102D46) /* 卡片和吉祥物面板。 */
 #define UI_COLOR_TRACK     UI_COLOR_HEX(0x26384A) /* 静止轨道。 */
 #define UI_COLOR_TEXT      UI_COLOR_HEX(0xF4F8FC) /* 主要文字。 */
+#define UI_COLOR_WHITE     0xFFFFU                /* 纯白，详情页设计稿文字与功率弧。 */
+#define UI_COLOR_GRAY_TRACK UI_COLOR_HEX(0x636363) /* 分组7设计稿功率条灰色底轨（99,99,99）。 */
+#define UI_COLOR_GRAY_TEXT  UI_COLOR_HEX(0xB3B3B3) /* 分组7设计稿底部次要文字（179,179,179）。 */
 #define UI_COLOR_MUTED     UI_COLOR_HEX(0x7E96AC) /* 次要文字和空闲状态。 */
 #define UI_COLOR_CYAN      UI_COLOR_HEX(0x39E7FF) /* 电压和强调信息。 */
 #define UI_COLOR_GREEN     UI_COLOR_HEX(0x35E59A) /* 充电和活动状态。 */
 #define UI_COLOR_YELLOW    UI_COLOR_HEX(0xFFD34D) /* 功率和当前选项。 */
 #define UI_COLOR_RED       UI_COLOR_HEX(0xFF667A) /* 错误状态。 */
-#define UI_COLOR_ORANGE    UI_COLOR_HEX(0xE8541F) /* 设计稿主强调色：齿轮、端口徽标、进度条和圆环。 */
+#define UI_COLOR_ORANGE    UI_COLOR_HEX(0xE85827) /* 设计稿主强调色：齿轮、端口徽标、进度条和圆环。 */
 
 /**
  * @brief  初始化固定命令队列、单行阻塞缓冲和错误状态。
@@ -104,6 +107,13 @@ uint8_t UI_DrawText(int16_t x, int16_t y, const char *text, uint8_t scale,
                     uint16_t foreground, uint16_t background);
 
 /**
+ * @brief  入队纯色背景、支持 scale/scale_div 分数倍缩放的文本。
+ * @retval 1 表示命令已接受，0 表示队列满。
+ */
+uint8_t UI_DrawTextEx(int16_t x, int16_t y, const char *text, uint8_t scale,
+                      uint8_t scale_div, uint16_t foreground, uint16_t background);
+
+/**
  * @brief  入队渐变背景文本，字符串会被复制到静态命令项。
  * @retval 1 表示命令已接受，0 表示队列满。
  */
@@ -162,6 +172,23 @@ uint8_t UI_DrawBitmapScaled(const UI_IndexedImage *image, int16_t x, int16_t y,
                             uint16_t background);
 
 /**
+ * @brief  入队缩放索引图，透明像素逐像素填充页面渐变背景（空闲页心宝动画用）。
+ * @retval 1 表示接受，0 表示队列满。
+ */
+uint8_t UI_DrawBitmapScaledGradient(const UI_IndexedImage *image, int16_t x, int16_t y,
+                                    uint16_t output_width, uint16_t output_height);
+
+/**
+ * @brief  入队缩放 1 位二值图，透明位取页面渐变背景，笔画位统一按指定前景色着色。
+ * @param  foreground 非透明像素的 RGB565 前景色（中文位图按语言/等级着色用）。
+ * @note   每字节 8 像素（bit7 最左），stride=(width+7)/8，仅用于中文点阵文案。
+ * @retval 1 表示接受，0 表示队列满。
+ */
+uint8_t UI_DrawBitmapScaledGradientTint(const UI_IndexedImage *image, int16_t x, int16_t y,
+                                        uint16_t output_width, uint16_t output_height,
+                                        uint16_t foreground);
+
+/**
  * @brief  入队从顶部开始顺时针增长的百分比功率圆环。
  * @retval 1 表示命令已接受，0 表示队列满。
  */
@@ -169,14 +196,6 @@ uint8_t UI_DrawPowerRing(int16_t center_x, int16_t center_y,
                          uint16_t outer_radius, uint16_t inner_radius,
                          uint8_t percent, uint16_t active_color,
                          uint16_t track_color, uint16_t background);
-
-/**
- * @brief  入队充电活动指示条，活动色块不表示 SOC 或百分比。
- * @retval 1 表示命令已接受，0 表示队列满。
- */
-uint8_t UI_DrawActivityBar(int16_t x, int16_t y, uint16_t width, uint16_t height,
-                           uint16_t phase, uint8_t active, uint16_t active_color,
-                           uint16_t track_color);
 
 /**
  * @brief  入队一个实心圆（端口圆形徽标、齿轮主体与齿），圆形外像素使用页面渐变背景。
@@ -249,6 +268,43 @@ uint8_t UI_DrawPowerRingGradient(int16_t center_x, int16_t center_y,
                                  uint16_t outer_radius, uint16_t inner_radius,
                                  uint8_t percent, uint16_t active_color,
                                  uint16_t track_color);
+
+/**
+ * @brief  入队详情页实心圆（端口徽标），圆外使用页面渐变背景。
+ * @retval 1 表示命令已接受，0 表示队列满。
+ */
+uint8_t UI_DrawDetailCircle(int16_t center_x, int16_t center_y,
+                            uint16_t radius, uint16_t color);
+
+/**
+ * @brief  入队详情页圆角矩形描边（信息框），框内外使用页面渐变背景。
+ * @retval 1 表示命令已接受，0 表示队列满。
+ */
+uint8_t UI_DrawDetailRoundRect(int16_t x, int16_t y, uint16_t width,
+                               uint16_t height, uint16_t radius,
+                               uint16_t thickness, uint16_t color);
+
+/**
+ * @brief  入队详情页功率圆环：整圈橙色底 + 3 点钟顺时针的白色功率弧（满量程 210 度）。
+ * @retval 1 表示命令已接受，0 表示队列满。
+ */
+uint8_t UI_DrawDetailRing(int16_t center_x, int16_t center_y,
+                          uint16_t outer_radius, uint16_t inner_radius,
+                          uint8_t percent, uint16_t ring_color,
+                          uint16_t arc_color);
+
+/**
+ * @brief  入队详情页仅白色功率弧带刷新：弧带外像素（圆心数字、橙色底环、背景）完全不动。
+ * @param  center_x,center_y 圆环圆心屏幕坐标。
+ * @param  outer_radius      橙色底环外半径，白色弧带为 (outer_radius-8)..(outer_radius-4)。
+ * @param  percent           实际输出功率占比 0..100，决定 3 点钟顺时针弧长（满量程 210 度）。
+ * @param  ring_color        弧带中未点亮部分恢复的橙色底环颜色。
+ * @param  arc_color         点亮的白色弧颜色。
+ * @retval 1 表示命令已接受，0 表示队列满。
+ */
+uint8_t UI_DrawDetailArc(int16_t center_x, int16_t center_y,
+                         uint16_t outer_radius, uint8_t percent,
+                         uint16_t ring_color, uint16_t arc_color);
 
 #ifdef __cplusplus
 }

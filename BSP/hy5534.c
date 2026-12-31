@@ -1,5 +1,12 @@
 #include "main.h"
 
+/* 输出电压校准偏移，单位 mV，默认 0 与手册换算完全一致。
+ * 手册只有电流零点偏移 Reg5D，没有电压校准寄存器；芯片 RegB1/B2 的 50mV/LSB
+ * 是板端 VBUS 采样值，与负载端测试仪之间可能存在线损或芯片 ADC 固定偏差。
+ * 例如板端显示 9.50V、负载端测试仪 9.28V，填 -200 即可让显示对齐 9.3V；
+ * 该偏移在换算 voltage_mv 时一次生效，power_mw 与全部下游显示同步使用校准值。 */
+#define HY5334_VOLTAGE_CAL_MV       0
+
 /* 两颗芯片在各自独立总线上的 7 位 I2C 从机地址。 */
 #define HY5334_I2C_ADDRESS          0x2DU
 /* 手册定义的测量校准、ADC、设备状态和协议状态寄存器地址。 */
@@ -198,7 +205,9 @@ static void HY5334_MP_EXTI_Init(void)
 
   gpio_init.Pin = GPIO_PIN_2 | GPIO_PIN_3;
   gpio_init.Mode = GPIO_MODE_IT_RISING_FALLING;
-  gpio_init.Pull = GPIO_NOPULL;
+  /* 未插入时 MP 输出为高阻，悬空会被耦合拉高导致误判插入并触发 I2C NACK；
+   * 加内部下拉使空闲电平确定为 0，真实插入时芯片 MP 的推挽高电平远强于内部下拉。 */
+  gpio_init.Pull = GPIO_PULLDOWN;
   gpio_init.Speed = GPIO_SPEED_FREQ_LOW;
   gpio_init.Alternate = 0U;
   HAL_GPIO_Init(GPIOA, &gpio_init);
@@ -254,9 +263,11 @@ HY5334_Status HY5334_Init(void)
 
   hy5334_initialized = 1U;
   HY5334_MP_EXTI_Init();
-  /* 打印上电时 MP 电平累积的初始事件掩码，中断函数本身不输出日志。 */
-  APP_LOG_INFO("[HY] init ok, initial_mp_mask=0x%02X\r\n",
-               (unsigned int)hy5334_pending_mp_events);
+  /* 打印上电时 MP 电平累积的初始事件掩码和 PA2/PA3 实时电平，便于与万用表核对。 */
+  APP_LOG_INFO("[HY] init ok, initial_mp_mask=0x%02X PA2=%u PA3=%u\r\n",
+               (unsigned int)hy5334_pending_mp_events,
+               (unsigned int)(HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_2) == GPIO_PIN_SET),
+               (unsigned int)(HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_3) == GPIO_PIN_SET));
   return HY5334_STATUS_OK;
 }
 
@@ -319,8 +330,11 @@ HY5334_Status HY5334_ReadPortState(HY5334_Chip chip, HY5334_PortState *state)
                                        &state->device_status_reg);
   if (status != HY5334_STATUS_OK)
   {
-    APP_LOG_ERROR("[HY%u] REG73 read failed, status=%u\r\n",
-                  (unsigned int)(chip + 1), (unsigned int)status);
+    APP_LOG_ERROR("[HY%u] REG73 read failed, status=%u MP(PA%u)=%u\r\n",
+                  (unsigned int)(chip + 1), (unsigned int)status,
+                  (unsigned int)(chip + 2),
+                  (unsigned int)(HAL_GPIO_ReadPin(GPIOA, HY5334_GetMPPin(chip)) ==
+                                 GPIO_PIN_SET));
     return status;
   }
 
@@ -1130,7 +1144,7 @@ HY5334_Status HY5334_SetQcPowerLimit(HY5334_Chip chip, uint32_t max_power_mw)
  * @note 读取 RegB0～B2 和 Reg5D 计算电流/电压/功率，同时读取 Reg73、RegC1、
  *       RegC3、RegC6、RegC7～CB 获取设备、端口、协议和 PD 请求信息。
  * @note 输出电流按 max(ADC电流码 - Reg5D偏移, 0) * 20mA 计算；
- *       输出电压为 ADC电压码 * 50mV，功率为 V * I / 1000。
+ *       输出电压为 ADC电压码 * 50mV + HY5334_VOLTAGE_CAL_MV（默认 0），功率为 V * I / 1000。
  *       PD 请求电压和电流分别按 20mV/LSB 与 10mA/LSB 换算。
  * @note MP 只决定是否允许 I2C 通信；函数先复用 HY5334_ReadPortState() 完成
  *       MP 和 RegC1 状态检测，再读取其他数据，port_attach 用于区分 NONE、C、A、A+C。
@@ -1261,7 +1275,12 @@ HY5334_Status HY5334_ReadData(HY5334_Chip chip, HY5334_Data *data)
   corrected_current_raw = (sample.adc_current_raw > current_offset) ?
                           (uint16_t)(sample.adc_current_raw - current_offset) :
                           0U;
-  sample.voltage_mv = (uint32_t)sample.adc_voltage_raw * 50U;
+  /* 手册换算：ADC_V(高8位<<1 | b2 bit0) × 50mV/LSB，再叠加标定偏移（默认 0）。 */
+  {
+    int32_t calibrated_mv = (int32_t)((uint32_t)sample.adc_voltage_raw * 50U) +
+                            HY5334_VOLTAGE_CAL_MV;
+    sample.voltage_mv = (calibrated_mv > 0) ? (uint32_t)calibrated_mv : 0U;
+  }
   sample.current_ma = (uint32_t)corrected_current_raw * 20U;
   sample.power_mw = (sample.voltage_mv * sample.current_ma) / 1000U;
 

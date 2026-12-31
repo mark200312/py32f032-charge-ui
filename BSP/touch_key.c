@@ -4,21 +4,39 @@
 
 /*
  * 文件职责：把一个数字触摸按键的原始电平转换成短按、双击和长按事件。
- * 主循环只负责周期调用，不在中断中绘图，也不在按键驱动内操作充电芯片。
+ * 采样由 SysTick 1ms 定时中断分频出 10ms 节拍驱动，中断内只采样并入队；
+ * 主循环只负责打印缓存日志和消费手势队列，不在按键驱动内绘图或操作充电芯片。
  */
 
-#if BSP_TOUCH_KEY_ENABLED
 /*
  * TTP233H-HA6 Q(1脚) -> BUTTON -> PA1；TOG(6脚)=0、AHLB(4脚)=0（均接 SGND），
- * 按规格书真值表为直接输出、CMOS 高电平有效：空闲 Q=0，触摸 Q=1，松开回 0。
- * PA1 因此配置为高电平有效 + 内部下拉。此前误按低有效读取，导致空闲低电平
- * 被当成“一直按住”，首次触摸反而打印 up hold=开机至今时长，随后误报长按。
+ * 规格书真值表 00 = 直接输出、CMOS 高电平有效：空闲 Q=0，触摸 Q=1，松开回 0。
+ *
+ * 但不同批次/接线若 AHLB 实际接高或 Q 输出反相，PA1 空闲会是高电平，此时必须
+ * 使用低有效配置，否则上电即被判为“一直按住”，既没有 down/up/gesture 日志，
+ * 25 秒后还会触发 [TOUCH] abnormal long active 异常兜底。
+ * 因此把极性集中成一个开关，默认 0 与 git 基线完全一致（高有效 + 内部下拉）；
+ * 若串口启动打印显示 PA1 idle=HIGH，只需把 BSP_TOUCH_KEY_ACTIVE_LOW 改为 1U
+ * （低有效 + 内部上拉），不需要改动任何手势状态机代码。
  */
+#ifndef BSP_TOUCH_KEY_ACTIVE_LOW
+#define BSP_TOUCH_KEY_ACTIVE_LOW          0U
+#endif
+
+#if BSP_TOUCH_KEY_ACTIVE_LOW
+#define BSP_TOUCH_KEY_ACTIVE_LEVEL        GPIO_PIN_RESET
+#define BSP_TOUCH_KEY_GPIO_PULL           GPIO_PULLUP
+#define BSP_TOUCH_KEY_ACTIVE_STR          "LOW"
+#else
+#define BSP_TOUCH_KEY_ACTIVE_LEVEL        GPIO_PIN_SET
+#define BSP_TOUCH_KEY_GPIO_PULL           GPIO_PULLDOWN
+#define BSP_TOUCH_KEY_ACTIVE_STR          "HIGH"
+#endif
+
+#if BSP_TOUCH_KEY_ENABLED
 #define BSP_TOUCH_KEY_GPIO_PORT           GPIOA
 #define BSP_TOUCH_KEY_GPIO_CLK_ENABLE()   __HAL_RCC_GPIOA_CLK_ENABLE()
 #define BSP_TOUCH_KEY_GPIO_PIN            GPIO_PIN_1
-#define BSP_TOUCH_KEY_ACTIVE_LEVEL        GPIO_PIN_SET
-#define BSP_TOUCH_KEY_GPIO_PULL           GPIO_PULLDOWN
 #endif
 
 static uint8_t s_touch_initialized;  /* 初始化完成后才允许扫描。 */
@@ -27,9 +45,97 @@ static uint8_t s_stable_pressed;     /* 经过消抖确认的稳定按下状态�
 static uint8_t s_long_sent;          /* 当前按下过程是否已经上报长按。 */
 static uint8_t s_click_pending;      /* 已有一次短释放，正在等待可能的第二次点击。 */
 static uint8_t s_second_tap;         /* 当前稳定按下是否为双击窗口内锁定的第二击。 */
+static uint8_t s_abnormal_lock;      /* 异常长有效后锁定，直到硬件回到无效电平才解锁。 */
 static uint32_t s_raw_change_tick;   /* 原始电平最近一次变化的时间。 */
 static uint32_t s_press_tick;        /* 消抖确认按下的时间。 */
 static uint32_t s_release_tick;      /* 第一次短释放的时间，用于双击计时。 */
+
+/* SysTick 中断扫描 + 主循环消费的事件/日志队列。
+ * 空闲动画页每 180ms 换一帧，192x160 逐行阻塞 SPI 发送会把主循环拖慢，
+ * 若按键扫描继续“数主循环次数”，短按会被整段漏采；所以扫描放进 SysTick 中断，
+ * 中断里只做 GPIO 采样与入队，printf 与 UI 分发一律留给主循环。 */
+#define BSP_TOUCH_EVT_QUEUE_SIZE     4U
+#define BSP_TOUCH_LOG_QUEUE_SIZE     8U
+
+typedef enum
+{
+  BSP_TOUCH_LOG_NONE = 0,
+  BSP_TOUCH_LOG_DOWN,
+  BSP_TOUCH_LOG_UP,
+  BSP_TOUCH_LOG_TAP2_LOCK,
+  BSP_TOUCH_LOG_TAP2_MISS,
+  BSP_TOUCH_LOG_GESTURE,
+  BSP_TOUCH_LOG_ABNORMAL
+} BSP_TouchKeyLogType;
+
+typedef struct
+{
+  BSP_TouchKeyLogType type;
+  uint32_t value;                    /* hold/gap 毫秒数或手势编号。 */
+} BSP_TouchKeyLogItem;
+
+static volatile BSP_TouchKeyEvent  s_evt_queue[BSP_TOUCH_EVT_QUEUE_SIZE];
+static volatile uint8_t            s_evt_head;
+static volatile uint8_t            s_evt_tail;
+static volatile uint8_t            s_evt_count;
+
+static volatile BSP_TouchKeyLogItem s_log_queue[BSP_TOUCH_LOG_QUEUE_SIZE];
+static volatile uint8_t            s_log_head;
+static volatile uint8_t            s_log_tail;
+static volatile uint8_t            s_log_count;
+
+/** 进入临界区并返回原 PRIMASK，用于保护单生产者/单消费者队列索引。 */
+static uint32_t BSP_TouchKey_EnterCritical(void)
+{
+  uint32_t primask = __get_PRIMASK();
+  __set_PRIMASK(1U);
+  return primask;
+}
+
+/** 退出临界区，恢复调用前的中断屏蔽状态。 */
+static void BSP_TouchKey_ExitCritical(uint32_t primask)
+{
+  __set_PRIMASK(primask);
+}
+
+/** 把手势事件入队；队列满时丢弃，绝不阻塞 SysTick。 */
+static void BSP_TouchKey_EventPush(BSP_TouchKeyEvent event)
+{
+  uint32_t primask;
+  uint8_t tail;
+
+  if (event == BSP_TOUCH_KEY_EVENT_NONE)
+  {
+    return;
+  }
+  primask = BSP_TouchKey_EnterCritical();
+  tail = s_evt_tail;
+  if (s_evt_count < BSP_TOUCH_EVT_QUEUE_SIZE)
+  {
+    s_evt_queue[tail] = event;
+    s_evt_tail = (uint8_t)((tail + 1U) & (BSP_TOUCH_EVT_QUEUE_SIZE - 1U));
+    s_evt_count++;
+  }
+  BSP_TouchKey_ExitCritical(primask);
+}
+
+/** 把一条按键调试日志入队；队列满时丢弃，绝不在中断里调用 printf。 */
+static void BSP_TouchKey_LogPush(BSP_TouchKeyLogType type, uint32_t value)
+{
+  uint32_t primask;
+  uint8_t tail;
+
+  primask = BSP_TouchKey_EnterCritical();
+  tail = s_log_tail;
+  if (s_log_count < BSP_TOUCH_LOG_QUEUE_SIZE)
+  {
+    s_log_queue[tail].type = type;
+    s_log_queue[tail].value = value;
+    s_log_tail = (uint8_t)((tail + 1U) & (BSP_TOUCH_LOG_QUEUE_SIZE - 1U));
+    s_log_count++;
+  }
+  BSP_TouchKey_ExitCritical(primask);
+}
 
 #if BSP_TOUCH_KEY_ENABLED
 /**
@@ -63,12 +169,21 @@ static uint8_t BSP_TouchKey_ReadRaw(void)
  */
 void BSP_TouchKey_Init(void)
 {
+  uint8_t idle_high = 0U;         /* 记录上电瞬间 PA1 真实电平，用于串口确认按键极性。 */
+
   s_touch_initialized = 0U;       /* 初始化期间先禁止扫描，避免未完成的状态被Process使用。 */
   s_raw_previous = 0U;            /* 默认上一次原始输入为未按下。 */
   s_stable_pressed = 0U;          /* 默认消抖后的稳定状态为未按下。 */
   s_long_sent = 0U;               /* 清除长按已发送标志，允许以后识别新的长按。 */
   s_click_pending = 0U;           /* 清除单击等待标志，避免启动后凭空产生短按事件。 */
   s_second_tap = 0U;              /* 清除双击第二击锁定标志。 */
+  s_abnormal_lock = 0U;           /* 清除异常长有效锁定，上电后允许正常识别。 */
+  {
+    uint32_t primask = BSP_TouchKey_EnterCritical();
+    s_evt_head = 0U; s_evt_tail = 0U; s_evt_count = 0U;
+    s_log_head = 0U; s_log_tail = 0U; s_log_count = 0U;
+    BSP_TouchKey_ExitCritical(primask);
+  }
   s_raw_change_tick = HAL_GetTick(); /* 以当前系统毫秒值作为原始电平计时起点。 */
   s_press_tick = s_raw_change_tick;  /* 按下时间戳先赋有效初值，防止使用未初始化数据。 */
   s_release_tick = s_raw_change_tick;/* 释放时间戳同样先赋有效初值。 */
@@ -86,15 +201,20 @@ void BSP_TouchKey_Init(void)
     HAL_GPIO_Init(BSP_TOUCH_KEY_GPIO_PORT, &gpio_init); /* 将上述配置写入 GPIO 硬件寄存器。 */
 
     /* 上电已经按住时不伪造一次点击或长按，等待先释放再开始识别。 */
+    idle_high = (HAL_GPIO_ReadPin(BSP_TOUCH_KEY_GPIO_PORT,
+                                  BSP_TOUCH_KEY_GPIO_PIN) == GPIO_PIN_SET) ? 1U : 0U;
     s_raw_previous = BSP_TouchKey_ReadRaw(); /* 读取一次真实电平，作为后续消抖比较的原始初值。 */
     s_stable_pressed = s_raw_previous;       /* 稳定状态与当前输入同步，避免启动时制造虚假边沿。 */
     s_long_sent = s_stable_pressed;          /* 若上电已按住则置1，屏蔽这次持续按住的长按事件。 */
   }
 #endif /* BSP_TOUCH_KEY_ENABLED：禁用时不编译上述 GPIO 访问代码。 */
 
-  s_touch_initialized = 1U; /* 软件及可选硬件均准备完成，允许主循环开始周期扫描。 */
-  /* 初始化只打印一次，enabled 状态用于确认当前是否读取真实 GPIO。 */
-  APP_LOG_INFO("[TOUCH] init ok, PA1 active-high enabled=%u\r\n",
+  s_touch_initialized = 1U; /* 软件及可选硬件均准备完成，允许 SysTick 中断开始 10ms 定时扫描。 */
+  /* 初始化只打印一次：idle 显示 PA1 上电真实电平，active 显示当前软件有效极性。
+   * 若 idle=HIGH 而 active=HIGH，说明极性反了，应把 BSP_TOUCH_KEY_ACTIVE_LOW 改为 1U。 */
+  APP_LOG_INFO("[TOUCH] init ok, PA1 idle=%s active=%s enabled=%u\r\n",
+               (idle_high != 0U) ? "HIGH" : "LOW",
+               BSP_TOUCH_KEY_ACTIVE_STR,
                (unsigned int)BSP_TOUCH_KEY_ENABLED);
 }
 
@@ -117,16 +237,14 @@ static BSP_TouchKeyEvent BSP_TouchKey_OnStableEdge(uint8_t pressed, uint32_t now
         ((now - s_release_tick) <= BSP_TOUCH_KEY_DOUBLE_CLICK_MS))
     {
       s_second_tap = 1U;             /* 锁定为双击第二击，等待本次正常释放。 */
-      APP_LOG_INFO("[TOUCH] tap2 lock, gap=%lums\r\n",
-                   (unsigned long)(now - s_release_tick));
+      BSP_TouchKey_LogPush(BSP_TOUCH_LOG_TAP2_LOCK, now - s_release_tick);
     }
     else
     {
       s_second_tap = 0U;             /* 窗口外的按下是独立的新一次点击。 */
       if (s_click_pending != 0U)
       {
-        APP_LOG_INFO("[TOUCH] tap2 miss, gap=%lums\r\n",
-                     (unsigned long)(now - s_release_tick));
+        BSP_TouchKey_LogPush(BSP_TOUCH_LOG_TAP2_MISS, now - s_release_tick);
       }
     }
     s_press_tick = now;              /* 记录按下起点，供长按判断使用。 */
@@ -159,13 +277,14 @@ static BSP_TouchKeyEvent BSP_TouchKey_OnStableEdge(uint8_t pressed, uint32_t now
  *         BSP_TOUCH_KEY_EVENT_SHORT：单击释放后 350ms 内没有第二次按下；
  *         BSP_TOUCH_KEY_EVENT_DOUBLE：双击窗口内开始第二击并正常释放；
  *         BSP_TOUCH_KEY_EVENT_LONG：同一次持续按下达到长按阈值，只上报一次。
- * @note   应由主循环约每 10ms 调用一次。函数只查询时间和 GPIO，不延时、不阻塞。
+ * @note   仅由 BSP_TouchKey_SysTick() 在 SysTick 中断中每 10ms 调用一次。
+ *         函数只查询时间和 GPIO，并把手势与日志入队，不延时、不打印、不阻塞。
  * @note   处理顺序：原始电平变化重新计时 -> 连续稳定 15ms 后确认按下/释放
  *         -> 普通释放进入单击等待或完成双击 -> 独立检查长按 -> 单击等待超时。
  * @note   每次调用最多返回一个事件；长按后的释放被明确排除，避免释放时又触发翻页。
  * @note   所有时间差均采用无符号减法，因此 HAL_GetTick() 计数回绕后仍能正确计算。
  */
-BSP_TouchKeyEvent BSP_TouchKey_Process(void)
+static BSP_TouchKeyEvent BSP_TouchKey_Process(void)
 {
   /* 每次扫描默认没有事件，只有满足某个完整手势条件时才改为对应事件。 */
   BSP_TouchKeyEvent event = BSP_TOUCH_KEY_EVENT_NONE;
@@ -184,6 +303,29 @@ BSP_TouchKeyEvent BSP_TouchKey_Process(void)
 #endif /* BSP_TOUCH_KEY_ENABLED */
   now = HAL_GetTick(); /* 读取当前系统毫秒计数，本次扫描后续时间差均以此为准。 */
 
+  /* 异常长有效锁定期间不再识别任何手势，直到 PA1 真正回到无效电平。
+   * 避免硬件一直有效时每 25 秒复位一次后又立刻 down -> 长按，导致页面反复乱跳。 */
+  if (s_abnormal_lock != 0U)
+  {
+    if (raw_pressed == 0U) /* 硬件已释放，清零全部状态并解除锁定。 */
+    {
+      s_abnormal_lock = 0U;
+      s_raw_previous = 0U;
+      s_stable_pressed = 0U;
+      s_raw_change_tick = now;
+      s_press_tick = now;
+      s_long_sent = 0U;
+      s_click_pending = 0U;
+      s_second_tap = 0U;
+    }
+    else
+    {
+      s_raw_previous = raw_pressed; /* 保持原始值同步，解锁瞬间不会制造假边沿。 */
+      s_raw_change_tick = now;
+      return BSP_TOUCH_KEY_EVENT_NONE;
+    }
+  }
+
   /* 原始电平每次变化都重新计时，连续稳定 15ms 才更新消抖状态。 */
   if (raw_pressed != s_raw_previous) /* 检测本次原始输入是否与上一次采样不同。 */
   {
@@ -196,14 +338,14 @@ BSP_TouchKeyEvent BSP_TouchKey_Process(void)
       ((now - s_raw_change_tick) >= BSP_TOUCH_KEY_DEBOUNCE_MS))
   {
     s_stable_pressed = raw_pressed; /* 消抖通过，把原始输入更新为新的稳定按键状态。 */
-    /* 按下/释放边沿各打印一次，便于串口日志核对低电平开始与持续时间。 */
+    /* 按下/释放边沿各入队一条日志，由主循环打印，便于核对开始与持续时间。 */
     if (s_stable_pressed != 0U)
     {
-      APP_LOG_INFO("[TOUCH] down\r\n"); /* 记录稳定按下开始时刻。 */
+      BSP_TouchKey_LogPush(BSP_TOUCH_LOG_DOWN, 0U); /* 记录稳定按下开始时刻。 */
     }
     else
     {
-      APP_LOG_INFO("[TOUCH] up hold=%lums\r\n", (unsigned long)(now - s_press_tick)); /* 记录本次按住总时长。 */
+      BSP_TouchKey_LogPush(BSP_TOUCH_LOG_UP, now - s_press_tick); /* 记录本次按住总时长。 */
     }
     /* 按下记录长按起点；释放按双击窗口分类，只有构成双击时返回事件。 */
     event = BSP_TouchKey_OnStableEdge(s_stable_pressed, now);
@@ -225,13 +367,16 @@ BSP_TouchKeyEvent BSP_TouchKey_Process(void)
   if ((s_stable_pressed != 0U) &&
       ((now - s_press_tick) >= BSP_TOUCH_KEY_ABNORMAL_HOLD_MS))
   {
-    APP_LOG_INFO("[TOUCH] abnormal long active, reset state\r\n");
+    BSP_TouchKey_LogPush(BSP_TOUCH_LOG_ABNORMAL, 0U);
     s_stable_pressed = 0U;          /* 强制回到未按下状态，等待硬件恢复正常电平。 */
     s_raw_previous = raw_pressed;   /* 同步当前真实原始电平，避免复位后立即产生假边沿。 */
     s_raw_change_tick = now;        /* 消抖计时从本次复位重新起算。 */
     s_long_sent = 0U;               /* 清除长按已发送标志。 */
     s_click_pending = 0U;           /* 清除单击等待，防止复位后补发 SHORT。 */
     s_second_tap = 0U;              /* 清除双击第二击锁定标志。 */
+    s_abnormal_lock = 1U;           /* 锁定状态机，等待硬件有效电平真正消失后才恢复。 */
+    BSP_TouchKey_EventPush(event);  /* 本轮若已产生长按也照常入队，不继续判断单击超时。 */
+    return event;
   }
 
   /* 双击窗口内没有第二次按下，才把第一次操作正式上报为短按。 */
@@ -243,13 +388,107 @@ BSP_TouchKeyEvent BSP_TouchKey_Process(void)
     event = BSP_TOUCH_KEY_EVENT_SHORT;   /* 双击等待超时后向应用层返回一次短按事件。 */
   }
 
-  /* 只有完整短按、双击或长按手势才打印，10ms 空扫描保持静默。 */
+  /* 只有完整短按、双击或长按手势才入队日志/事件，10ms 空扫描保持静默。 */
   if (event != BSP_TOUCH_KEY_EVENT_NONE)
   {
-    APP_LOG_INFO("[TOUCH] gesture=%u (1=short 2=double 3=long)\r\n",
-                 (unsigned int)event);
+    BSP_TouchKey_LogPush(BSP_TOUCH_LOG_GESTURE, (uint32_t)event);
+    BSP_TouchKey_EventPush(event);
   }
-  return event; /* 返回本次扫描结果；应用层根据SHORT、DOUBLE或LONG执行对应页面操作。 */
+  return event; /* 返回本次扫描结果；非中断模式调用者也可直接使用该返回值。 */
+}
+
+/**
+ * @brief  SysTick 每 1ms 调用一次，内部按 10ms 节拍扫描按键。
+ * @param  无。
+ * @retval 无。
+ * @note   扫描与 LCD 阻塞 SPI 发送彻底解耦，空闲动画页也不会漏掉短按。
+ */
+void BSP_TouchKey_SysTick(void)
+{
+  static uint8_t s_systick_div = 0U; /* 1ms 节拍分频，累计 10 次即 10ms 扫描一次。 */
+
+  s_systick_div++;
+  if (s_systick_div >= 10U)
+  {
+    s_systick_div = 0U;
+    (void)BSP_TouchKey_Process();
+  }
+}
+
+/**
+ * @brief  从手势队列取出一个已完成的事件，供主循环分发给应用状态机。
+ * @param  无。
+ * @retval BSP_TOUCH_KEY_EVENT_NONE 表示队列为空；否则返回一个完整手势。
+ */
+BSP_TouchKeyEvent BSP_TouchKey_PopEvent(void)
+{
+  uint32_t primask;
+  uint8_t head;
+  BSP_TouchKeyEvent event = BSP_TOUCH_KEY_EVENT_NONE;
+
+  primask = BSP_TouchKey_EnterCritical();
+  head = s_evt_head;
+  if (s_evt_count != 0U)
+  {
+    event = s_evt_queue[head];
+    s_evt_head = (uint8_t)((head + 1U) & (BSP_TOUCH_EVT_QUEUE_SIZE - 1U));
+    s_evt_count--;
+  }
+  BSP_TouchKey_ExitCritical(primask);
+  return event;
+}
+
+/**
+ * @brief  打印中断扫描期间缓存的按键日志，把 printf 移出 SysTick 中断。
+ * @param  无。
+ * @retval 无。
+ */
+void BSP_TouchKey_FlushLogs(void)
+{
+  BSP_TouchKeyLogItem item;
+  uint32_t primask;
+  uint8_t head;
+
+  for (;;)
+  {
+    primask = BSP_TouchKey_EnterCritical();
+    head = s_log_head;
+    if (s_log_count == 0U)
+    {
+      BSP_TouchKey_ExitCritical(primask);
+      break;
+    }
+    item = s_log_queue[head];
+    s_log_head = (uint8_t)((head + 1U) & (BSP_TOUCH_LOG_QUEUE_SIZE - 1U));
+    s_log_count--;
+    BSP_TouchKey_ExitCritical(primask);
+
+    switch (item.type)
+    {
+      case BSP_TOUCH_LOG_DOWN:
+        APP_LOG_INFO("[TOUCH] down\r\n");
+        break;
+      case BSP_TOUCH_LOG_UP:
+        APP_LOG_INFO("[TOUCH] up hold=%lums\r\n", (unsigned long)item.value);
+        break;
+      case BSP_TOUCH_LOG_TAP2_LOCK:
+        APP_LOG_INFO("[TOUCH] tap2 lock, gap=%lums\r\n", (unsigned long)item.value);
+        break;
+      case BSP_TOUCH_LOG_TAP2_MISS:
+        APP_LOG_INFO("[TOUCH] tap2 miss, gap=%lums\r\n", (unsigned long)item.value);
+        break;
+      case BSP_TOUCH_LOG_GESTURE:
+        APP_LOG_INFO("[TOUCH] gesture=%u (1=short 2=double 3=long)\r\n",
+                     (unsigned int)item.value);
+        break;
+      case BSP_TOUCH_LOG_ABNORMAL:
+        APP_LOG_INFO("[TOUCH] abnormal long active, reset state\r\n");
+        break;
+      case BSP_TOUCH_LOG_NONE:
+      default:
+        break;
+    }
+  }
 }
 
 /**

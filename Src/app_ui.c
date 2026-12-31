@@ -1,6 +1,7 @@
 #include "main.h"              /* HAL 类型、系统接口及工程公共声明。 */
 #include "app_ui.h"            /* 本模块对外页面事件和端口更新接口。 */
 #include "ui_draw.h"           /* 绘图命令入队、同步渲染接口和 RGB565 调色板。 */
+#include "ui_lang_cn_assets.h" /* 中文点阵与设置主页设计稿图标（1bit 二值位图）。 */
 #include "power_allocator.h"   /* 功率模式、功率计划及设置选择接口。 */
 #include "ntc.h"               /* NTC 温度状态、阈值等级，用于全屏过温提示页。 */
 #include "touch_key.h"         /* 读取长按起始时刻，判断按压是否真正发生在当前页面。 */
@@ -18,9 +19,12 @@
  * 后续 UI_DrawProcess() 返回、UI_DrawIsIdle() 为真且没有 SPI 错误，才表示本批已实际绘制。
  *
  * 页面流程：上电图形淡入 -> 双行文字横向展开 -> 完整 Logo 停留
- *   -> 按最新端口状态进入空闲动画或真实数据充电页 -> 短按查看功率页、长按设置模式
- *   -> 双击确认所选模式 -> 全部拔出后返回空闲动画。
+ *   -> 按最新端口状态进入空闲动画或真实数据充电页 -> 短按查看功率页、长按进设置主页
+ *   -> 设置主页单击切换「充电模式/语言切换」、双击进对应子页
+ *   -> 模式子页或语言子页双击确认后回空闲动画 -> 全部拔出后返回空闲动画。
  * 显示原则：不使用阻塞式秒级延时，不伪造手机型号或 SOC，动画只刷新对应控件。
+ *           数值区无周期/定时刷新，只有量化后的显示内容真正变化才重绘对应局部区域；
+ *           数值变化需连续多次采样稳定后才确认，插拔/协议等离散状态立即刷新。
  * 资源原则：不使用 LVGL、动态内存和浮点运算，适配 64KB Flash、8KB RAM。
  */
 
@@ -36,10 +40,12 @@
 #define APP_UI_BOOT_TEXT_END_MS     (APP_UI_BOOT_ICON_END_MS + \
                                      APP_UI_BOOT_TEXT_REVEAL_MS) /* 文字展开结束的相对时刻。 */
 #define APP_UI_MASCOT_PERIOD_MS     180U   /* 吉祥物相邻两帧的切换间隔，单位 ms。 */
-#define APP_UI_ACTIVITY_PERIOD_MS   60U    /* 充电活动条的位置刷新间隔，单位 ms。 */
-#define APP_UI_ACTIVITY_STEP        4U     /* 每次刷新增加到活动条相位的步进值。 */
-#define APP_UI_DISPLAY_REFRESH_MS   2000U  /* 稳定数值区的最小刷新间隔，不影响动画和状态切换。 */
+#define APP_UI_CHARGE_BAR_PERIOD_MS 500U   /* 充电主页进度条 1/4~4/4 每档停留时间，单位 ms。 */
+#define APP_UI_CHARGE_BAR_STEPS     4U     /* 充电主页进度条循环档位数。 */
+#define APP_UI_PREVIEW_LOG_MS       2000U  /* 仅串口预览日志的最小打印间隔，不参与屏幕刷新调度。 */
+#define APP_UI_STABLE_SAMPLES       2U     /* 数值变化需连续多少次采样一致才上屏，抑制抖动且无固定刷新节拍。 */
 #define APP_UI_FILTER_WEIGHT        8U     /* 指数滤波总权重：历史值占7/8，新采样占1/8。 */
+#define APP_UI_FP_INVALID           0xFFFFFFFFUL /* 显示指纹未同步时的哨兵值。 */
 
 /* 新启动 Logo 按 252x58 原始尺寸居中放在 320x170 屏幕上。 */
 #define APP_UI_BOOT_LOGO_X          34     /* Logo 左上角 X 坐标：(320-252)/2。 */
@@ -49,9 +55,11 @@
 #define APP_UI_DIRTY_FULL           (1U << 0)  /* 整页无效，需要重绘静态区域和全部控件。 */
 #define APP_UI_DIRTY_DATA           (1U << 1)  /* 采样值或端口状态变化，需要重绘数据区域。 */
 #define APP_UI_DIRTY_MASCOT         (1U << 2)  /* 动画帧变化，需要重绘吉祥物区域。 */
-#define APP_UI_DIRTY_ACTIVITY       (1U << 3)  /* 活动相位变化，需要重绘底部活动条。 */
+#define APP_UI_DIRTY_CHARGE_BAR     (1U << 3)  /* 充电进度条档位变化，需要重绘进度条与小火箭。 */
 #define APP_UI_DIRTY_BOOT_LOGO      (1U << 4)  /* 图形亮度或文字可见宽度变化，需要局部重绘。 */
 #define APP_UI_DIRTY_MODE_SEL       (1U << 5)  /* 模式页橙色选中框移动，只需重绘旧框和新框两个局部区域。 */
+#define APP_UI_DIRTY_SETTINGS_SEL   (1U << 6)  /* 设置主页橙色选中框上下移动。 */
+#define APP_UI_DIRTY_LANG_SEL       (1U << 7)  /* 语言子页橙色选中框左右移动。 */
 
 /* 空闲体系子页面（齿轮页、模式页）无有效按键时的自动返回时间。 */
 #define APP_UI_IDLE_SUBPAGE_TIMEOUT_MS   10000U /* 10秒无有效操作后返回空闲主页。 */
@@ -65,8 +73,10 @@ typedef enum
 {
   APP_UI_PAGE_BOOT = 0,  /* 上电启动页：图形淡入、双行文字展开并短暂停留。 */
   APP_UI_PAGE_IDLE,      /* 空闲动画主页：无设备时循环播放空闲动画。 */
-  APP_UI_PAGE_GEAR,      /* 齿轮设置提示页：空闲页单击进入，长按2秒进入模式页。 */
+  APP_UI_PAGE_GEAR,      /* 齿轮设置提示页：空闲页单击进入，长按2秒进入设置主页。 */
+  APP_UI_PAGE_SETTINGS_MAIN, /* 设置主页：上下两项「充电模式/语言切换」，单击切换、双击进子页。 */
   APP_UI_PAGE_MODE,      /* 三模式选择页：单击切换，双击确认并返回空闲页。 */
+  APP_UI_PAGE_LANGUAGE,  /* 语言子页：「中文/English」双列，单击切换、双击确认语言并回空闲页。 */
   APP_UI_PAGE_CHARGE,    /* 充电主页：设备插入时的默认页面。 */
   APP_UI_PAGE_POWER,     /* 总功率页：显示整机总功率和三路明细。 */
   APP_UI_PAGE_DETAIL,    /* 充电口详情页：单个端口的电压、电流、功率和协议。 */
@@ -110,28 +120,45 @@ static uint8_t s_ui_ready;           /* 0=LCD 未就绪并禁止绘图，1=允�
 static uint8_t s_page;               /* 当前页面，取值为 AppUI_Page。 */
 static uint8_t s_dirty;              /* APP_UI_DIRTY_xxx 按位组合，记录待生成命令的区域而非 LCD 硬件状态。 */
 static uint8_t s_mascot_frame;       /* 当前吉祥物帧号，范围 0~5。 */
-static uint16_t s_activity_phase;    /* 活动条动画相位，不代表 SOC。 */
+static uint8_t s_charge_bar_step;    /* 充电主页进度条当前档位，取值 1~4（1/4~4/4）。 */
 static uint8_t s_boot_icon_level;    /* 左侧图形当前亮度等级，范围 0~8。 */
 static uint16_t s_boot_text_width;   /* 双行文字当前可见源宽度，范围 0~168。 */
 static uint32_t s_boot_start_tick;   /* 黑屏、图形淡入和文字展开共用的计时起点。 */
 static uint32_t s_boot_hold_start_tick; /* 完整 Logo 实际绘制完成后的独立停留计时起点，0=尚未开始。 */
 static uint32_t s_last_logo_tick;    /* 上一次更新 Logo 动画画面时的 HAL_GetTick()。 */
 static uint32_t s_last_mascot_tick;  /* 上一次吉祥物换帧时的 HAL_GetTick()。 */
-static uint32_t s_last_activity_tick;/* 上一次活动条更新时的 HAL_GetTick()。 */
+static uint32_t s_last_charge_bar_tick; /* 上一次充电进度条换档时的 HAL_GetTick()。 */
 static PowerAllocator_Mode s_settings_mode; /* 模式页正在浏览、尚未确认的临时模式。 */
 static uint8_t s_settings_drawn_mode;  /* 屏幕上橙色选中框当前所在模式，供局部移动时擦除旧框。 */
+static uint8_t s_settings_item;        /* 设置主页临时选项：0=充电模式，1=语言切换。 */
+static uint8_t s_settings_drawn_item;  /* 设置主页屏幕上橙色框当前所在项，供局部移动擦除。 */
+static uint8_t s_language_sel;         /* 语言子页临时选项：UI_LANG_CN 或 UI_LANG_EN。 */
+static uint8_t s_language_drawn_sel;   /* 语言子页屏幕上橙色框当前所在项，供局部移动擦除。 */
 static uint8_t s_detail_port;        /* 详情页当前端口下标：0=C1，1=C2，2=A1。 */
 static uint32_t s_timeout_tick;      /* 子页面最近一次生效操作的时间戳，用于超时自动返回。 */
 static uint32_t s_filter_voltage_mv[APP_UI_PORT_COUNT]; /* 三口各自连续滤波的电压，不直接等于屏幕量化值。 */
 static uint32_t s_filter_current_ma[APP_UI_PORT_COUNT]; /* 三口各自连续滤波的电流，仅用于显示。 */
 static uint8_t s_filter_ready_mask;        /* 每一位表示对应端口是否已用首个有效样本初始化滤波值。 */
-static uint32_t s_display_tick[APP_UI_PORT_COUNT]; /* 各口最近一次实际改变显示数值或状态的时间。 */
+static AppUI_PortSnapshot s_pending_port[APP_UI_PORT_COUNT]; /* 待稳定确认的新显示快照。 */
+static uint8_t s_pending_count[APP_UI_PORT_COUNT]; /* 候选快照连续出现的采样次数。 */
 static uint32_t s_preview_tick[APP_UI_PORT_COUNT]; /* PORT=0 等无法进入ACTIVE时，串口预览的上次打印时间。 */
 static uint32_t s_attach_tick[APP_UI_PORT_COUNT];  /* 各口本次进入 ACTIVE 的时刻，用于详情页充电时长。 */
 static uint8_t s_attach_valid[APP_UI_PORT_COUNT];  /* 每一位表示对应端口是否已记录有效的插入时刻。 */
 static uint8_t s_overtemp_return_page;  /* 进入过温页前所在页面，温度恢复后返回该页面。 */
 static int16_t s_overtemp_last_deci;    /* 最近一次提交到过温页显示的温度，单位 0.1°C。 */
 static uint8_t s_overtemp_last_level;   /* 最近一次提交到过温页显示的等级，见 NTC_Level。 */
+
+/* 各页面已提交到 LCD 的显示内容指纹：即使 DATA 被置脏，也只重绘指纹变化的区域。 */
+static uint32_t s_power_row_bar_fp[APP_UI_PORT_COUNT];  /* 总功率页每行进度条百分比指纹。 */
+static uint32_t s_power_row_text_fp[APP_UI_PORT_COUNT]; /* 总功率页每行右侧功率文本指纹。 */
+static uint32_t s_power_bottom_fp;                      /* 总功率页底部（已用/总预算）指纹。 */
+static uint32_t s_detail_badge_fp;                /* 详情页左上端口徽标指纹（当前端口下标）。 */
+static uint32_t s_detail_time_fp;                 /* 详情页右上充电时长分钟数指纹。 */
+static uint32_t s_detail_budget_fp;               /* 详情页左下圆心最大功率预算指纹。 */
+static uint32_t s_detail_arc_fp;                  /* 详情页左下白色实际功率弧百分比指纹。 */
+static uint32_t s_detail_volt_fp;                 /* 详情页右下实际输出电压指纹（状态+0.1V）。 */
+static uint32_t s_detail_current_fp;              /* 详情页右下实际输出电流指纹（状态+0.1A）。 */
+static const char *s_detail_proto_text;           /* 详情页右下协议框已显示的协议文本指针。 */
 
 /**
  * @brief  计算 C1、C2、A1 三个物理端口的总功率。
@@ -208,6 +235,208 @@ static uint8_t AppUI_IsCharging(void)
 }
 
 /**
+ * @brief  比较两个端口显示快照的可见字段是否一致。
+ * @param  a 第一个快照。
+ * @param  b 第二个快照。
+ * @retval 1 表示屏幕可见内容完全相同，0 表示至少有一个显示字段不同。
+ * @note   RegC1 诊断寄存器不参与比较，避免不可见字节变化触发无意义刷新。
+ */
+static uint8_t AppUI_SnapshotDisplayEqual(const AppUI_PortSnapshot *a,
+                                           const AppUI_PortSnapshot *b)
+{
+  if ((a->status != b->status) ||
+      (a->voltage_mv != b->voltage_mv) ||
+      (a->current_ma != b->current_ma) ||
+      (a->power_mw != b->power_mw) ||
+      (a->requested_voltage_mv != b->requested_voltage_mv) ||
+      (a->requested_current_ma != b->requested_current_ma) ||
+      (a->requested_position != b->requested_position) ||
+      (a->protocol != b->protocol))
+  {
+    return 0U;
+  }
+  return 1U;
+}
+
+/**
+ * @brief  读取详情页当前应显示的协议文本，无协议统一为 NONE。
+ * @param  无；使用 s_detail_port 指向的端口快照。
+ * @retval 只读协议字符串指针。
+ */
+static uint8_t AppUI_HasDetailProtocol(void)
+{
+  uint8_t index = s_detail_port;
+
+  /* 端口下标异常或无协议内容时返回 0。 */
+  if (index >= APP_UI_PORT_COUNT) return 0U;
+  if ((s_ports[index].protocol == NULL) || (s_ports[index].protocol[0] == '\0')) return 0U;
+  return 1U;
+}
+
+static const char *AppUI_DetailProtocolText(void)
+{
+  uint8_t index = s_detail_port;
+
+  /* 端口下标异常时不访问快照数组。 */
+  if (index >= APP_UI_PORT_COUNT) return "NONE";
+  /* 无协议或空字符串统一返回 NONE 标识，避免误读成 MONE。 */
+  if (AppUI_HasDetailProtocol() == 0U) return "NONE";
+  return s_ports[index].protocol;
+}
+
+/**
+ * @brief  计算总功率页某一行进度条填充百分比指纹。
+ * @param  index 物理端口索引。
+ * @retval 实际输出占该口预算的百分比；仅进度条变化时才刷新该行条形区。
+ */
+static uint32_t AppUI_PowerRowBarFingerprint(uint8_t index)
+{
+  return (uint32_t)AppUI_PortPercent(index);
+}
+
+/**
+ * @brief  计算总功率页某一行右侧功率数值文本指纹。
+ * @param  index 物理端口索引。
+ * @retval 状态与显示精度量化功率的组合指纹；仅数值文本变化时才刷新该数字区。
+ */
+static uint32_t AppUI_PowerRowTextFingerprint(uint8_t index)
+{
+  uint32_t power = 0U;
+
+  /* 非 ACTIVE 行显示 "--"，功率统一按 0 编码。 */
+  if (s_ports[index].status == APP_UI_PORT_ACTIVE)
+  {
+    /* C 口显示整数 W，A1 显示 0.1W，与 AppUI_FormatDecimal() 的量化精度一致。 */
+    power = s_ports[index].power_mw /
+            ((index == APP_UI_PORT_A1) ? 100U : 1000U);
+  }
+  return ((uint32_t)s_ports[index].status << 24) | (power & 0xFFFFU);
+}
+
+/**
+ * @brief  计算总功率页底部已用/总预算的显示指纹。
+ * @param  无。
+ * @retval 已用整数 W 与总预算整数 W 的组合指纹。
+ */
+static uint32_t AppUI_PowerBottomFingerprint(void)
+{
+  PowerAllocator_Plan plan;
+
+  PowerAllocator_GetPlan(&plan);
+  return ((AppUI_TotalPower() / 1000U) << 16) |
+         ((plan.total_limit_mw / 1000U) & 0xFFFFU);
+}
+
+/**
+ * @brief  计算详情页左上端口徽标指纹。
+ * @param  无。
+ * @retval 当前详情页端口下标。
+ */
+static uint32_t AppUI_DetailBadgeFingerprint(void)
+{
+  return (uint32_t)s_detail_port;
+}
+
+/**
+ * @brief  计算详情页充电时长（分钟）指纹。
+ * @param  无。
+ * @retval 分钟数；端口非 ACTIVE 或插入时刻无效时返回 APP_UI_FP_INVALID（显示 --）。
+ */
+static uint32_t AppUI_DetailTimeFingerprint(void)
+{
+  uint8_t index = s_detail_port;
+
+  /* 非 ACTIVE 或未记录插入时刻，显示 "--"。 */
+  if ((index >= APP_UI_PORT_COUNT) ||
+      (s_ports[index].status != APP_UI_PORT_ACTIVE) ||
+      (s_attach_valid[index] == 0U))
+  {
+    return APP_UI_FP_INVALID;
+  }
+  return (HAL_GetTick() - s_attach_tick[index]) / 60000U; /* 无符号差值自然处理回绕。 */
+}
+
+/**
+ * @brief  计算详情页左下圆心最大功率预算（整数 W）指纹。
+ * @param  无。
+ * @retval 当前聚焦端口的最大功率预算整数 W；仅预算变化时刷新圆心数字。
+ */
+static uint32_t AppUI_DetailBudgetFingerprint(void)
+{
+  return AppUI_PortBudgetMw(s_detail_port) / 1000U;
+}
+
+/**
+ * @brief  计算详情页左下白色实际功率弧百分比指纹。
+ * @param  无。
+ * @retval 实际输出功率占该口最大功率的百分比；仅功率变化时刷新白色弧带。
+ */
+static uint32_t AppUI_DetailArcFingerprint(void)
+{
+  return (uint32_t)AppUI_PortPercent(s_detail_port);
+}
+
+/**
+ * @brief  计算详情页右下实际输出电压指纹（状态 + 0.1V 量化值）。
+ * @param  无。
+ * @retval 状态与实测电压的组合指纹；仅电压变化时触发电压槽位单独重绘。
+ */
+static uint32_t AppUI_DetailVoltFingerprint(void)
+{
+  uint8_t index = s_detail_port;
+  uint32_t fp = ((uint32_t)s_ports[index].status) << 16;
+
+  /* 仅 ACTIVE 时显示实测输出电压，其余状态显示 "--"；与绘制函数保持一致。 */
+  if (s_ports[index].status == APP_UI_PORT_ACTIVE)
+  {
+    fp |= ((s_ports[index].voltage_mv / 100U) & 0xFFFFU);
+  }
+  return fp;
+}
+
+/**
+ * @brief  计算详情页右下实际输出电流指纹（状态 + 0.1A 量化值）。
+ * @param  无。
+ * @retval 状态与实测电流的组合指纹；仅电流变化时触发电流槽位单独重绘。
+ */
+static uint32_t AppUI_DetailCurrentFingerprint(void)
+{
+  uint8_t index = s_detail_port;
+  uint32_t fp = ((uint32_t)s_ports[index].status) << 16;
+
+  /* 仅 ACTIVE 时显示实测输出电流，其余状态清空该槽位；与绘制函数保持一致。 */
+  if (s_ports[index].status == APP_UI_PORT_ACTIVE)
+  {
+    fp |= ((s_ports[index].current_ma / 100U) & 0xFFFFU);
+  }
+  return fp;
+}
+
+/**
+ * @brief  把当前全部显示指纹同步为已绘制内容，供整页重绘后使用。
+ * @param  无。
+ * @retval 无。
+ */
+static void AppUI_SyncDisplayFingerprints(void)
+{
+  uint8_t i;
+
+  for (i = 0U; i < APP_UI_PORT_COUNT; i++)
+  {
+    s_power_row_bar_fp[i] = AppUI_PowerRowBarFingerprint(i);
+    s_power_row_text_fp[i] = AppUI_PowerRowTextFingerprint(i);
+  }
+  s_power_bottom_fp = AppUI_PowerBottomFingerprint();
+  s_detail_badge_fp = AppUI_DetailBadgeFingerprint();
+  s_detail_time_fp = AppUI_DetailTimeFingerprint();
+  s_detail_budget_fp = AppUI_DetailBudgetFingerprint();
+  s_detail_arc_fp = AppUI_DetailArcFingerprint();
+  s_detail_volt_fp = AppUI_DetailVoltFingerprint();
+  s_detail_current_fp = AppUI_DetailCurrentFingerprint();
+  s_detail_proto_text = AppUI_DetailProtocolText();
+}
+
+/**
  * @brief  不使用浮点和 sprintf，将整数采样值转换为带小数的 ASCII 文本。
  * @param  output   至少 12 字节的输出缓冲，函数在末尾自动写入字符串结束符。
  * @param  value    原始整数值，例如电压 12345 表示 12345mV。
@@ -262,34 +491,19 @@ static void AppUI_FormatDecimal(char *output, uint32_t value, uint32_t unit,
 }
 
 /**
- * @brief  获取模式页工具用的短名称（不含功率），用于横向三框第一行。
- * @param  mode：节能、均衡或全速模式。
- * @retval 只读短名称字符串；无效编号返回 "----"。
+ * @brief  获取模式页第一行两字名称对应的语言包文案编号。
+ * @param  mode：护机、智能或性能模式。
+ * @retval UI_LangId，英文为 ECO/SMART/TURBO，中文为护机/智能/性能位图。
+ * @note   第二行三列共用 UI_LANG_MODE_LINE2（MODE / 模式），按设计稿不显示功率数字。
  */
-static const char *AppUI_ModeName(PowerAllocator_Mode mode)
+static UI_LangId AppUI_ModeLine1LangId(PowerAllocator_Mode mode)
 {
   switch (mode)
   {
-    case POWER_ALLOCATOR_MODE_ECO:     return "ECO";   /* 养护模式。 */
-    case POWER_ALLOCATOR_MODE_BALANCE: return "SMART"; /* 智能模式。 */
-    case POWER_ALLOCATOR_MODE_FULL:    return "TURBO"; /* 性能模式。 */
-    default:                           return "----";  /* 未知模式占位。 */
-  }
-}
-
-/**
- * @brief  获取模式页工具用的功率档位文本，用于横向三框第二行。
- * @param  mode：节能、均衡或全速模式。
- * @retval 只读功率字符串；无效编号返回 "--W"。
- */
-static const char *AppUI_ModeWatts(PowerAllocator_Mode mode)
-{
-  switch (mode)
-  {
-    case POWER_ALLOCATOR_MODE_ECO:     return "25W";  /* 单口节能上限。 */
-    case POWER_ALLOCATOR_MODE_BALANCE: return "45W";  /* 单口均衡上限。 */
-    case POWER_ALLOCATOR_MODE_FULL:    return "65W";  /* 单口全速上限。 */
-    default:                           return "--W";  /* 未知模式占位。 */
+    case POWER_ALLOCATOR_MODE_ECO:     return UI_LANG_MODE_CARE_L1;  /* 护机。 */
+    case POWER_ALLOCATOR_MODE_BALANCE: return UI_LANG_MODE_SMART_L1; /* 智能。 */
+    case POWER_ALLOCATOR_MODE_FULL:    return UI_LANG_MODE_PERF_L1;  /* 性能。 */
+    default:                           return UI_LANG_MODE_SMART_L1;
   }
 }
 
@@ -332,154 +546,318 @@ static uint8_t AppUI_DrawBootLogo(void)
  * @brief  根据当前页面提交对应尺寸的吉祥物动画帧命令。
  * @param  无。
  * @retval 1 表示命令已接受或当前页无需吉祥物，0 表示命令未入队。
- * @note   空闲页按原始 48:40 比例显示为 192x160；充电页显示为 108x90。
+ * @note   空闲页按原始 48:40 比例显示为 192x160；充电页按 2 倍整数放大显示为 96x80。
+ *         两页透明底均跟随页面渐变，无额外面板底板。
  *         返回成功仅表示命令已保存，实际像素在 UI_DrawProcess() 中发送。
  */
 static uint8_t AppUI_DrawMascot(void)
 {
-  const UI_IndexedImage *image = UI_AssetGetMascot(s_mascot_frame); /* 帧资源位于 Flash，入队和同步绘制期间保持不变。 */
+  const UI_IndexedImage *image = UI_AssetGetMascot(s_mascot_frame); /* 帧资源位于外挂 Flash，入队和同步绘制期间保持不变。 */
+
+  /* 外挂 Flash 动画尚未接入时资源为空，不产生任何绘制命令。 */
+  if (image == NULL) return 1U;
 
   if (s_page == APP_UI_PAGE_IDLE)
   {
-    /* 192x160 保持 6:5 比例，水平居中且屏幕上下各留 5 像素。 */
-    return UI_DrawBitmapScaled(image, 64, 5, 192U, 160U, 0x0000U);
+    /* 192x160 保持 6:5 比例，水平居中且屏幕上下各留 5 像素；透明底跟随页面渐变。 */
+    return UI_DrawBitmapScaledGradient(image, 64, 5, 192U, 160U);
   }
   if (s_page == APP_UI_PAGE_CHARGE)
   {
-    /* 108x90 同样保持 6:5 比例，并在 108x96 面板内垂直居中。 */
-    return UI_DrawBitmapScaled(image, 204, 23, 108U, 90U, UI_COLOR_PANEL);
+    /* 分组21设计稿心宝位于右侧、进度条上方；96x80 为原始 48x40 的 2 倍整数放大。 */
+    return UI_DrawBitmapScaledGradient(image, 188, 26, 96U, 80U);
   }
 
   return 1U; /* 其他页面没有吉祥物，视为无需排队的成功空操作。 */
 }
 
 /**
- * @brief  提交充电主页的整机总功率大字命令。
- * @param  无。
- * @retval 1 表示背景和文字命令均已入队。
- * @note   先覆盖数值区域再绘制文字，局部刷新时不会残留更长旧数字。
- *         总功率显示为整数 W，隐藏无意义的小幅波动。
+ * @brief  提交总功率页某一行的静态橙色端口徽标，仅在整页绘制时调用。
+ * @param  row 自上而下的显示行号：0=C1，1=C2，2=A1。
+ * @retval 1 表示命令已入队，0 表示行号越界或入队失败。
  */
-static uint8_t AppUI_DrawTotalPower(void)
+static uint8_t AppUI_DrawChargeRowBadge(uint8_t row)
 {
-  char text[12];        /* 格式化暂存，UI 接口会立即复制内容。 */
-  uint8_t accepted = 1U;/* 聚合背景和文字命令的入队结果。 */
+  static const uint8_t row_order[APP_UI_PORT_COUNT] = {
+    APP_UI_PORT_C1, APP_UI_PORT_C2, APP_UI_PORT_A1 /* 自上而下：C1、C2、A1，对应设计稿 C1/A1/A2 三行。 */
+  };
+  static const char *const port_names[APP_UI_PORT_COUNT] = {"C1", "C2", "A1"}; /* 按快照下标索引的名称。 */
+  static const int16_t row_cy[APP_UI_PORT_COUNT] = {24, 68, 112}; /* 三行圆心/条中心 Y，按设计稿 0.2 等比换算。 */
+  uint8_t accepted = 1U;     /* 聚合入队结果。 */
+  uint8_t index;             /* 本行对应的端口下标。 */
+  int16_t cy;                /* 本行圆心 Y。 */
+  const char *name;          /* 端口固定名称。 */
 
-  accepted &= UI_DrawGradientRect(12, 58, 184, 26); /* 总功率文字底层背景。 */
-  AppUI_FormatDecimal(text, AppUI_TotalPower(), 1000U, 0U, 'W'); /* 整数 W。 */
-  accepted &= UI_DrawTextGradient(12, 60, text, 3U, UI_COLOR_YELLOW); /* 三倍字号。 */
+  /* 越界行号不访问查找表。 */
+  if (row >= APP_UI_PORT_COUNT) return 0U;
+  index = row_order[row];
+  cy = row_cy[row];
+  name = port_names[index];
+
+  /* 实际橙色实心圆徽标：圆心 (31,cy)、半径 15，白色大号端口名。 */
+  accepted &= UI_DrawFillCircle(31, cy, 15U, UI_COLOR_ORANGE);
+  {
+    uint16_t nw = UI_TextWidth(name, 2U); /* 2 倍字号，白色字母居中。 */
+    accepted &= UI_DrawTextEx((int16_t)(31 - (nw / 2U)), (int16_t)(cy - 7),
+                              name, 2U, 1U, UI_COLOR_WHITE, UI_COLOR_ORANGE);
+  }
   return accepted;
 }
 
 /**
- * @brief  提交总功率页三路明细：自上而下顺序 A1、C1、C2，含徽标、进度条和功率值。
- * @param  无。
- * @retval 1 表示整批数据命令均已入队，0 表示至少一条命令未入队。
- * @note   进度条填充比例 = 该口功率 ÷ 该口预算；无设备行显示 --W 或 ERR。
- *         底部再输出分隔线与“已用总功率/总预算”。
+ * @brief  提交总功率页某一行的进度条，仅填充百分比变化时单独刷新。
+ * @param  row 自上而下的显示行号：0=C1，1=C2，2=A1。
+ * @retval 1 表示命令已入队，0 表示行号越界或入队失败。
+ * @note   覆盖区 x=54..245，与左侧徽标（16..46）和右侧数字区（246..307）互不重叠。
  */
-static uint8_t AppUI_DrawChargeData(void)
+static uint8_t AppUI_DrawChargeRowBar(uint8_t row)
 {
   static const uint8_t row_order[APP_UI_PORT_COUNT] = {
-    APP_UI_PORT_A1, APP_UI_PORT_C1, APP_UI_PORT_C2 /* 自上而下的显示顺序。 */
+    APP_UI_PORT_C1, APP_UI_PORT_C2, APP_UI_PORT_A1
   };
-  static const char *const port_names[APP_UI_PORT_COUNT] = {"C1", "C2", "A1"}; /* 按快照下标索引的名称。 */
+  static const int16_t row_cy[APP_UI_PORT_COUNT] = {24, 68, 112};
+  int16_t cy;            /* 本行进度条垂直中心。 */
+  uint8_t percent;       /* 实际输出 / 该口最大功率。 */
+
+  /* 越界行号不访问查找表。 */
+  if (row >= APP_UI_PORT_COUNT) return 0U;
+  cy = row_cy[row];
+  percent = AppUI_PortPercent(row_order[row]);
+
+  /* 只覆盖条形槽位，徽标和右侧数字一个字节都不改写。 */
+  return (uint8_t)(UI_DrawGradientRect(54, (int16_t)(cy - 13), 192U, 26U) &
+                   UI_DrawRoundBar(57, (int16_t)(cy - 10), 186U, 20U, percent,
+                                   UI_COLOR_ORANGE, UI_COLOR_GRAY_TRACK));
+}
+
+/**
+ * @brief  提交总功率页某一行右侧的实际功率数字，仅数值文本变化时单独刷新。
+ * @param  row 自上而下的显示行号：0=C1，1=C2，2=A1。
+ * @retval 1 表示命令已入队，0 表示行号越界或入队失败。
+ * @note   覆盖区 x=246..307，与左侧进度条区（54..245）互不重叠；最长 5 字符数值从 248 起。
+ */
+static uint8_t AppUI_DrawChargeRowText(uint8_t row)
+{
+  static const uint8_t row_order[APP_UI_PORT_COUNT] = {
+    APP_UI_PORT_C1, APP_UI_PORT_C2, APP_UI_PORT_A1
+  };
+  static const int16_t row_cy[APP_UI_PORT_COUNT] = {24, 68, 112};
   char text[12];             /* 局部格式化数组，入队时被复制。 */
+  uint8_t accepted = 1U;     /* 聚合入队结果。 */
+  uint8_t index;             /* 本行对应的端口下标。 */
+  int16_t cy;                /* 本行文本垂直中心。 */
+
+  /* 越界行号不访问查找表。 */
+  if (row >= APP_UI_PORT_COUNT) return 0U;
+  index = row_order[row];
+  cy = row_cy[row];
+
+  /* 最右侧显示各口实际充电功率：有输出就显示数值，无输出显示 --W（与分组7设计稿一致）。 */
+  if (s_ports[index].status == APP_UI_PORT_ACTIVE)
+  {
+    /* A1 使用 100mW 量化，保留一位小数；C 口仍为整数 W。 */
+    AppUI_FormatDecimal(text, s_ports[index].power_mw, 1000U,
+                        (index == APP_UI_PORT_A1) ? 1U : 0U, 'W');
+  }
+  else
+  {
+    text[0] = '-'; text[1] = '-'; text[2] = 'W'; text[3] = '\0'; /* 无输出占位，保留 W 单位。 */
+  }
+  accepted &= UI_DrawGradientRect(246, (int16_t)(cy - 11), 62U, 22U);
+  accepted &= UI_DrawTextGradientEx((int16_t)(306 - UI_TextWidth(text, 2U)),
+                                    (int16_t)(cy - 7), text, 2U, 1U,
+                                    UI_COLOR_WHITE);
+  return accepted;
+}
+
+/**
+ * @brief  提交总功率页单行完整数据，用于整页绘制。
+ * @param  row 自上而下的显示行号：0=C1，1=C2，2=A1。
+ * @retval 1 表示该行命令均已入队，0 表示行号越界或入队失败。
+ */
+static uint8_t AppUI_DrawChargeRow(uint8_t row)
+{
+  uint8_t accepted = 1U; /* 聚合徽标、进度条和数字三个槽位。 */
+
+  accepted &= AppUI_DrawChargeRowBadge(row);
+  accepted &= AppUI_DrawChargeRowBar(row);
+  accepted &= AppUI_DrawChargeRowText(row);
+  return accepted;
+}
+
+/**
+ * @brief  提交总功率页底部的静态分隔线、放大橙点与「总功率」标签，仅在整页绘制时调用。
+ * @param  无。
+ * @retval 1 表示命令均已入队，0 表示入队失败。
+ */
+static uint8_t AppUI_DrawChargeBottomStatic(void)
+{
+  uint8_t accepted = 1U; /* 聚合入队结果。 */
+
+  accepted &= UI_DrawFillRect(13, 136, 294U, 2U, UI_COLOR_WHITE);          /* 白色分隔线。 */
+  accepted &= UI_DrawFillCircle(20, 154, 7U, UI_COLOR_ORANGE);             /* 橙色圆点放大到直径 15，与总功率垂直居中。 */
+  accepted &= UI_LangDraw(UI_LANG_TOTAL, 34, 144, 2U, 1U,                  /* 英文 TOTAL 2 倍 / 中文「总功率」64x20 位图。 */
+                          UI_COLOR_GRAY_TEXT);
+  return accepted;
+}
+
+/* 底部 3x7 1bit 陡峭斜杠：2 倍放大为 6x14，比 5x7 ASCII '/'（10x14）更贴近分组7设计稿斜率。 */
+static const uint8_t s_bottom_slash_rows[7][1] =
+{
+  {0x20U}, /* ..# */
+  {0x20U}, /* ..# */
+  {0x40U}, /* .#. */
+  {0x40U}, /* .#. */
+  {0x40U}, /* .#. */
+  {0x80U}, /* #.. */
+  {0x80U}  /* #.. */
+};
+static const uint16_t s_bottom_slash_palette[2] =
+{
+  0x0000U, /* 索引 0：透明，取页面渐变背景。 */
+  0xFFFFU  /* 索引 1：笔画占位，绘制时着前景色。 */
+};
+static const UI_IndexedImage s_bottom_slash =
+{
+  3U, 7U, 1U, 0U,
+  (const char *)s_bottom_slash_rows,
+  s_bottom_slash_palette
+};
+#define APP_UI_BOTTOM_SLASH_WIDTH  6U  /* 3x7 放大 2 倍后的斜杠宽。 */
+#define APP_UI_BOTTOM_SLASH_HEIGHT 14U /* 与 2 倍 5x7 数字同高。 */
+#define APP_UI_BOTTOM_SLASH_GAP    3U  /* 斜杠前后留白：紧密但不与数字粘连。 */
+
+/**
+ * @brief  提交总功率页底部已用/总预算数值，仅数值变化时单独刷新。
+ * @param  无。
+ * @retval 1 表示命令均已入队，0 表示入队失败。
+ * @note   覆盖区 x=184..307 与左侧静态「总功率」（中文 34..98、英文 TOTAL 34..92）互不重叠；字号 2 倍与行内右侧数值一致。
+ *         斜杠改用 3x7 陡峭 1bit 位图（6x14），前后各留 3px 空白，紧密且不粘连。
+ */
+static uint8_t AppUI_DrawChargeBottom(void)
+{
   char total_used[8];        /* 已用总功率文本。 */
   char total_max[8];         /* 总预算文本。 */
   uint8_t accepted = 1U;     /* 聚合入队结果。 */
-  uint8_t row;               /* 自上而下的行号。 */
+  uint16_t used_w;           /* 已用功率宽度。 */
+  uint16_t max_w;            /* 总预算宽度。 */
+  uint16_t full_w;           /* 三段加两侧留白的总宽。 */
+  int16_t base_x;            /* 整串右对齐起点。 */
+  int16_t slash_x;           /* 陡峭斜杠起点。 */
+  int16_t max_x;             /* 总预算起点。 */
   PowerAllocator_Plan plan;  /* 读取总预算用于底部显示。 */
 
-  /* 遍历三行端口，每行画徽标、进度条和功率值。 */
-  for (row = 0U; row < APP_UI_PORT_COUNT; row++)
-  {
-    uint8_t index = row_order[row];               /* 本行对应的端口下标。 */
-    int16_t row_y = (int16_t)(30 + (row * 46));   /* 行顶部 Y：30/76/122，避免末行压到分隔线。 */
-    int16_t badge_cy = (int16_t)(row_y + 7);      /* 徽标圆心与进度条垂直居中。 */
-    uint8_t percent = AppUI_PortPercent(index);   /* 本行进度百分比。 */
-    const char *name = port_names[index];         /* 端口固定名称。 */
-
-    /* 圆形端口徽标：橙底白字。 */
-    accepted &= UI_DrawFillCircle(32, badge_cy, 16U, UI_COLOR_ORANGE);
-    {
-      uint16_t nw = UI_TextWidth(name, 1U); /* 徽标文字宽度。 */
-      accepted &= UI_DrawText((int16_t)(32 - (nw / 2U)), (int16_t)(badge_cy - 3),
-                              name, 1U, UI_COLOR_TEXT, UI_COLOR_ORANGE);
-    }
-
-    /* 圆角进度条：橙色填充 + 灰色轨道。 */
-    accepted &= UI_DrawRoundBar(58, row_y, 156U, 14U, percent,
-                                UI_COLOR_ORANGE, UI_COLOR_TRACK);
-
-    /* 右侧功率值：在线时 C1/C2 显示整数 W，A1 显示一位小数 W；错误显示 ERR，空闲显示 --W。 */
-    if (s_ports[index].status == APP_UI_PORT_ACTIVE)
-    {
-      /* A1 使用 100mW 量化，必须保留一位小数才能显示 22.5W；C 口仍为整数。 */
-      AppUI_FormatDecimal(text, s_ports[index].power_mw, 1000U,
-                          (index == APP_UI_PORT_A1) ? 1U : 0U, 'W');
-      accepted &= UI_DrawTextGradient(226, (int16_t)(row_y - 1), text, 2U, UI_COLOR_TEXT);
-    }
-    else
-    {
-      accepted &= UI_DrawTextGradient(226, (int16_t)(row_y - 1),
-                                      (s_ports[index].status == APP_UI_PORT_ERROR) ? "ERR" : "--W",
-                                      2U, UI_COLOR_MUTED);
-    }
-  }
-
-  /* 底部总功率行：分隔线 + 橙点 + TOTAL + 已用/总预算。 */
   PowerAllocator_GetPlan(&plan);                                           /* 取当前计划。 */
   AppUI_FormatDecimal(total_used, AppUI_TotalPower(), 1000U, 0U, 'W');     /* 已用功率。 */
   AppUI_FormatDecimal(total_max, plan.total_limit_mw, 1000U, 0U, 'W');     /* 总预算。 */
 
-  accepted &= UI_DrawFillRect(14, 146, 292, 2U, UI_COLOR_TRACK);           /* 分隔线。 */
-  accepted &= UI_DrawFillCircle(22, 157, 5U, UI_COLOR_ORANGE);             /* 橙色圆点。 */
-  accepted &= UI_DrawTextGradient(34, 152, "TOTAL", 1U, UI_COLOR_MUTED);   /* 总功率标签。 */
-  accepted &= UI_DrawTextGradient(190, 150, total_used, 2U, UI_COLOR_TEXT);/* 已用功率。 */
-  {
-    uint16_t used_w = UI_TextWidth(total_used, 2U);            /* 已用文本宽度。 */
-    int16_t slash_x = (int16_t)(190 + used_w + 2);             /* 斜杠位置。 */
-    accepted &= UI_DrawTextGradient(slash_x, 150, "/", 2U, UI_COLOR_MUTED); /* 分隔斜杠。 */
-    accepted &= UI_DrawTextGradient((int16_t)(slash_x + 16), 150, total_max, 2U, UI_COLOR_MUTED); /* 总预算。 */
-  }
+  used_w = UI_TextWidth(total_used, 2U);                 /* 已用功率宽度。 */
+  max_w = UI_TextWidth(total_max, 2U);                   /* 总预算宽度。 */
+  full_w = (uint16_t)(used_w + APP_UI_BOTTOM_SLASH_WIDTH + max_w +
+                      (2U * APP_UI_BOTTOM_SLASH_GAP));   /* 含两侧留白的总宽。 */
+  base_x = (int16_t)(306 - full_w);                      /* 整串右对齐起点。 */
+  slash_x = (int16_t)(base_x + used_w + APP_UI_BOTTOM_SLASH_GAP);
+  max_x = (int16_t)(slash_x + APP_UI_BOTTOM_SLASH_WIDTH + APP_UI_BOTTOM_SLASH_GAP);
 
-  return accepted; /* 返回整批入队结果，实际 SPI 绘制由后续 UI_DrawProcess() 同步执行。 */
+  accepted &= UI_DrawGradientRect(184, 142, 124U, 24U); /* 覆盖最宽「100W / 100W」且不碰左侧「总功率」。 */
+  accepted &= UI_DrawTextGradientEx(base_x, 147, total_used, 2U, 1U,
+                                    UI_COLOR_WHITE);                       /* 已用功率：白色，2 倍字号。 */
+  accepted &= UI_DrawBitmapScaledGradientTint(&s_bottom_slash, slash_x, 147,
+                                              APP_UI_BOTTOM_SLASH_WIDTH,
+                                              APP_UI_BOTTOM_SLASH_HEIGHT,
+                                              UI_COLOR_GRAY_TEXT);          /* 陡峭斜杠：灰色，带渐变透明底。 */
+  accepted &= UI_DrawTextGradientEx(max_x, 147, total_max, 2U, 1U,
+                                    UI_COLOR_GRAY_TEXT);                   /* 总预算：灰色，与斜杠隔开。 */
+
+  return accepted;
 }
 
 /**
- * @brief  将当前活动相位提交为充电页底部活动条绘制命令。
+ * @brief  提交总功率页整块数据区（三行明细 + 底部总功率），用于整页绘制。
  * @param  无。
- * @retval 1 表示命令已接受，0 表示队列未接受该命令。
- * @note   色块循环只表达充电活动，不表示手机 SOC 或充电百分比；
- *         本函数只入队，下一轮 UI_DrawProcess() 才生成并发送像素。
+ * @retval 1 表示整批数据命令均已入队，0 表示至少一条命令未入队。
  */
-static uint8_t AppUI_DrawActivity(void)
+static uint8_t AppUI_DrawChargeData(void)
 {
-  /* 相位按值复制进命令，后续动画递增不会影响已经排队的这一帧。 */
-  return UI_DrawActivityBar(12, 150, 296, 10, s_activity_phase, 1U,
-                            UI_COLOR_GREEN, UI_COLOR_TRACK);
+  uint8_t accepted = 1U; /* 聚合入队结果。 */
+  uint8_t row;           /* 自上而下的行号。 */
+
+  /* 遍历三行端口，再追加底部总功率行。 */
+  for (row = 0U; row < APP_UI_PORT_COUNT; row++)
+  {
+    accepted &= AppUI_DrawChargeRow(row);
+  }
+  accepted &= AppUI_DrawChargeBottomStatic();
+  accepted &= AppUI_DrawChargeBottom();
+  return accepted;
+}
+
+/* 充电主页（分组21设计稿）进度条与小火箭的布局常量，整页与局部刷新共用。 */
+#define APP_UI_CHARGE_BAR_X         28U   /* 进度条左边界。 */
+#define APP_UI_CHARGE_BAR_Y         110U  /* 进度条上边界。 */
+#define APP_UI_CHARGE_BAR_W         264U  /* 进度条总宽，264/4=66 像素每档。 */
+#define APP_UI_CHARGE_BAR_H         18U   /* 进度条高度。 */
+#define APP_UI_CHARGE_ROCKET_W      16U   /* 小火箭宽度。 */
+#define APP_UI_CHARGE_ROCKET_H      16U   /* 小火箭高度。 */
+#define APP_UI_CHARGE_ROCKET_PAD    6U    /* 小火箭距橙色段右端的内边距。 */
+
+/**
+ * @brief  提交充电主页静态标题：语言包标题与设计稿黄色闪电图标。
+ * @param  无。
+ * @retval 1 表示文字与闪电命令均已入队。
+ * @note   中英标题共用 (30,70) 起点与 124x24 槽位：中文「智能充电」23px 高，
+ *         英文 "SMART CHARGE" 为 Impact 窄体 20px 高、底边与中文齐平；
+ *         黄色闪电固定 x=160（30+124+6），两种语言位置完全一致，右侧 x>=188 留给吉祥物。
+ */
+static uint8_t AppUI_DrawChargeTitle(void)
+{
+  uint8_t accepted = 1U; /* 聚合文字与图标的入队结果。 */
+
+  accepted &= UI_LangDraw(UI_LANG_CHARGE_TITLE, 30, 70, 3U, 1U, UI_COLOR_TEXT);
+  accepted &= UI_DrawBitmapScaledGradient(UI_AssetGetChargeBolt(), 160, 72,
+                                           UI_ASSET_CHARGE_BOLT_WIDTH,
+                                           UI_ASSET_CHARGE_BOLT_HEIGHT); /* 透明底跟随页面渐变。 */
+  return accepted;
 }
 
 /**
- * @brief  提交充电主页命令：品牌、充电标题、整机总功率、吉祥物和活动条。
+ * @brief  提交充电主页 1/4~4/4 进度条与跟随移动的小火箭。
+ * @param  无。
+ * @retval 1 表示进度条与火箭命令均已入队，0 表示队列满。
+ * @note   仅刷新进度条所在区域，标题、心宝与背景完全不动；
+ *         火箭透明像素填橙色，与填充段无缝融合。
+ */
+static uint8_t AppUI_DrawChargeBar(void)
+{
+  uint8_t percent = (uint8_t)(s_charge_bar_step * (100U / APP_UI_CHARGE_BAR_STEPS)); /* 25/50/75/100。 */
+  int16_t fill_w = (int16_t)((APP_UI_CHARGE_BAR_W * s_charge_bar_step) / APP_UI_CHARGE_BAR_STEPS);
+  int16_t rocket_x = (int16_t)APP_UI_CHARGE_BAR_X + fill_w -
+                     (int16_t)(APP_UI_CHARGE_ROCKET_W + APP_UI_CHARGE_ROCKET_PAD);
+  int16_t rocket_y = (int16_t)(APP_UI_CHARGE_BAR_Y +
+                               ((APP_UI_CHARGE_BAR_H - APP_UI_CHARGE_ROCKET_H) / 2U));
+  uint8_t accepted = 1U; /* 聚合进度条与火箭的入队结果。 */
+
+  accepted &= UI_DrawRoundBar(APP_UI_CHARGE_BAR_X, APP_UI_CHARGE_BAR_Y,
+                              APP_UI_CHARGE_BAR_W, APP_UI_CHARGE_BAR_H,
+                              percent, UI_COLOR_ORANGE, UI_COLOR_GRAY_TRACK);
+  accepted &= UI_DrawBitmap(UI_AssetGetChargeRocket(), rocket_x, rocket_y, 1U,
+                            UI_COLOR_ORANGE); /* 火箭内部透明像素恢复橙色填充。 */
+  return accepted;
+}
+
+/**
+ * @brief  按分组21设计稿提交充电主页命令：英文标题、心宝和循环进度条。
  * @param  无。
  * @retval 1 表示整批命令均已入队，0 表示至少一条命令未入队。
- * @note   充电主页只显示整机总功率；各口明细在总功率页和详情页查看。
- *         本函数只入队，实际 SPI 发送由后续 UI_DrawProcess() 完成。
+ * @note   本函数只入队，实际 SPI 发送由后续 UI_DrawProcess() 完成。
  */
 static uint8_t AppUI_DrawChargeHome(void)
 {
   uint8_t accepted = 1U; /* 聚合主页所有命令的入队结果。 */
 
-  accepted &= UI_DrawTextGradient(12, 10, "MIRACLE HEART", 1U, UI_COLOR_MUTED); /* 品牌文字。 */
-  accepted &= UI_DrawTextGradient(12, 28, "FAST CHARGING", 2U, UI_COLOR_TEXT);  /* 页面标题。 */
-  accepted &= UI_DrawTextGradient(12, 49, "TOTAL POWER", 1U, UI_COLOR_MUTED);   /* 总功率标签。 */
-  accepted &= UI_DrawFillRect(204, 20, 108, 96, UI_COLOR_PANEL);                /* 吉祥物底板。 */
-  accepted &= UI_DrawTextGradient(12, 136, "CHARGE ACTIVITY", 1U, UI_COLOR_MUTED); /* 活动条标签。 */
-  accepted &= AppUI_DrawTotalPower(); /* 三倍字号总功率。 */
-  accepted &= AppUI_DrawMascot();     /* 充电页吉祥物动画帧。 */
-  accepted &= AppUI_DrawActivity();   /* 底部活动条。 */
+  accepted &= AppUI_DrawChargeTitle(); /* 英文标题与黄色闪电。 */
+  accepted &= AppUI_DrawMascot();      /* 心宝动画帧。 */
+  accepted &= AppUI_DrawChargeBar();   /* 1/4~4/4 进度条与小火箭。 */
   return accepted;
 }
 
@@ -497,26 +875,37 @@ static uint8_t AppUI_DrawTotalPowerPage(void)
   return accepted;
 }
 
-/* 模式页三个横向选项框的统一几何参数：整页绘制与橙色框局部移动共用，保证无接缝。 */
-#define APP_UI_MODE_BOX_W        92U  /* 单个模式框宽度。 */
-#define APP_UI_MODE_BOX_H        96U  /* 单个模式框高度。 */
-#define APP_UI_MODE_BOX_Y        46U  /* 模式框顶部 Y。 */
-#define APP_UI_MODE_BOX_GAP      9U   /* 相邻模式框间距。 */
-#define APP_UI_MODE_BOX_START_X  14U  /* 第一个模式框左边 X。 */
+/* 模式页按设计稿横排三列，每列四字模式拆成上下两行（每行两字），不显示功率：
+ * 三列中心 x=74/160/246，橙框 86x80 @y=64，两行文字 y=78 / y=109。
+ * 整页绘制与橙色框局部移动共用同一组坐标，保证无接缝。 */
+#define APP_UI_MODE_BOX_W        86U  /* 选中框宽度。 */
+#define APP_UI_MODE_BOX_H        80U  /* 选中框高度。 */
+#define APP_UI_MODE_BOX_Y        64U  /* 选中框顶部 Y。 */
 #define APP_UI_MODE_BOX_RADIUS   16U  /* 选中框圆角半径。 */
 #define APP_UI_MODE_BOX_LINE     3U   /* 选中框描边线宽。 */
-#define APP_UI_MODE_NAME_Y_OFF   28U  /* 第一行名称相对框顶的偏移。 */
-#define APP_UI_MODE_WATT_Y_OFF   62U  /* 第二行功率相对框顶的偏移。 */
+#define APP_UI_MODE_LINE1_Y      78U  /* 第一行两字（护机/智能/性能）顶部 Y。 */
+#define APP_UI_MODE_LINE2_Y      109U /* 第二行「模式」顶部 Y。 */
 
 /**
- * @brief  计算第 index 个模式框的左边 X 坐标。
+ * @brief  计算第 index 个模式列的水平中心 X。
+ * @param  index：模式枚举下标 0~2（护机、智能、性能）。
+ * @retval 该列水平中心 X。
+ */
+static uint16_t AppUI_ModeCenterX(uint8_t index)
+{
+  static const uint16_t centers[POWER_ALLOCATOR_MODE_COUNT] = {74U, 160U, 246U};
+  if (index >= POWER_ALLOCATOR_MODE_COUNT) return (uint16_t)(LCD_WIDTH / 2U);
+  return centers[index];
+}
+
+/**
+ * @brief  计算第 index 个模式选中框的左边 X 坐标。
  * @param  index：模式枚举下标 0~2。
- * @retval 该选项框左上角 X。
+ * @retval 选中框左上角 X。
  */
 static uint16_t AppUI_ModeBoxX(uint8_t index)
 {
-  return (uint16_t)(APP_UI_MODE_BOX_START_X +
-                    ((uint16_t)index * (APP_UI_MODE_BOX_W + APP_UI_MODE_BOX_GAP)));
+  return (uint16_t)(AppUI_ModeCenterX(index) - (APP_UI_MODE_BOX_W / 2U));
 }
 
 /**
@@ -531,24 +920,17 @@ static uint8_t AppUI_DrawSettings(void)
   uint8_t accepted = 1U; /* 聚合每个设置页命令的接收结果，任一失败都必须重试整页。 */
   uint8_t i;             /* 当前模式枚举下标。 */
 
-  /* 顶部居中操作提示：1.5 倍字号（介于 1 倍标签与 2 倍模式文字之间），位置下移。 */
-  {
-    const char *hint = "DOUBLE:SWITCH"; /* 双击切换提示。 */
-    uint16_t hw = UI_TextWidthEx(hint, 3U, 2U); /* 3/2 倍字号宽度，用于水平居中。 */
-    accepted &= UI_DrawTextGradientEx((int16_t)((LCD_WIDTH - hw) / 2U), 22,
-                                      hint, 3U, 2U, UI_COLOR_MUTED);
-  }
+  /* 顶部居中操作提示：中英均为同字体 17px 高 1bit 位图，按当前语言自动居中。 */
+  accepted &= UI_LangDrawCentered(UI_LANG_MODE_HINT, (int16_t)(LCD_WIDTH / 2U), 23,
+                                  2U, 1U, UI_COLOR_MUTED);
 
-  /* 按功率分配器枚举顺序横向排列三个模式框。 */
+  /* 按设计稿横排三列：每列两行「护机/智能/性能」+「模式」，无功率数字。 */
   for (i = 0U; i < POWER_ALLOCATOR_MODE_COUNT; i++)
   {
     PowerAllocator_Mode mode = (PowerAllocator_Mode)i; /* 将循环下标还原为模式枚举。 */
-    uint16_t bx = AppUI_ModeBoxX(i);          /* 当前框左边 X。 */
-    uint16_t center = (uint16_t)(bx + (APP_UI_MODE_BOX_W / 2U)); /* 当前框水平中心。 */
-    const char *name = AppUI_ModeName(mode);  /* 第一行短名称。 */
-    const char *watt = AppUI_ModeWatts(mode); /* 第二行功率。 */
-    uint16_t nw = UI_TextWidth(name, 2U);     /* 名称像素宽度。 */
-    uint16_t ww = UI_TextWidth(watt, 2U);     /* 功率像素宽度。 */
+    uint16_t center = AppUI_ModeCenterX(i);   /* 当前列水平中心。 */
+    uint16_t bx = AppUI_ModeBoxX(i);          /* 当前列选中框左边 X。 */
+    UI_LangId line1_id = AppUI_ModeLine1LangId(mode); /* 第一行两字名称编号。 */
 
     /* 仅当前临时选中的模式绘制橙色圆角选中框。 */
     if (mode == s_settings_mode)
@@ -558,13 +940,13 @@ static uint8_t AppUI_DrawSettings(void)
                                           APP_UI_MODE_BOX_RADIUS, APP_UI_MODE_BOX_LINE,
                                           UI_COLOR_ORANGE);
     }
-    /* 名称与功率两行文字水平居中，未选中项无边框。 */
-    accepted &= UI_DrawTextGradient((int16_t)(center - (nw / 2U)),
-                                    (int16_t)(APP_UI_MODE_BOX_Y + APP_UI_MODE_NAME_Y_OFF),
-                                    name, 2U, UI_COLOR_TEXT);
-    accepted &= UI_DrawTextGradient((int16_t)(center - (ww / 2U)),
-                                    (int16_t)(APP_UI_MODE_BOX_Y + APP_UI_MODE_WATT_Y_OFF),
-                                    watt, 2U, UI_COLOR_MUTED);
+    /* 第一行两字与第二行「模式」：中英均用同款微软雅黑 1bit 点阵（墨迹 18px 高、起点 y=1），水平居中。 */
+    accepted &= UI_LangDrawCentered(line1_id, (int16_t)center,
+                                    (int16_t)APP_UI_MODE_LINE1_Y,
+                                    5U, 2U, UI_COLOR_TEXT);
+    accepted &= UI_LangDrawCentered(UI_LANG_MODE_LINE2, (int16_t)center,
+                                    (int16_t)APP_UI_MODE_LINE2_Y,
+                                    5U, 2U, UI_COLOR_TEXT);
   }
 
   /* 记录本批整页已画出的橙色框位置，后续单击只需局部移动，不再整屏重绘。 */
@@ -617,6 +999,219 @@ static uint8_t AppUI_DrawSettingsCursor(void)
   return accepted;
 }
 
+/* ======================== 设置主页与语言子页 ========================
+ * 齿轮页长按 2 秒先进入设置主页（上下两项：充电模式 / 语言切换），
+ * 单击上下切换，双击进入对应子页；语言子页左右两列「中文 / English」，
+ * 双击确认后调用 UI_LanguageSet() 并回空闲动画页。
+ * 两项与两列共用同一套橙色圆角框坐标，整页绘制与局部移动严格对齐。 */
+#define APP_UI_SETTINGS_BOX_W      212U /* 设置主页选中框宽度，容纳中英两版文案与固定图标。 */
+#define APP_UI_SETTINGS_BOX_H       48U /* 设置主页选中框高度。 */
+#define APP_UI_SETTINGS_BOX_Y0      38U /* 第一项（充电模式）选中框顶部 Y。 */
+#define APP_UI_SETTINGS_ITEM_STEP   56U /* 上下两项选中框的垂直间距。 */
+#define APP_UI_SETTINGS_BOX_RADIUS  20U /* 设置主页选中框圆角半径。 */
+#define APP_UI_SETTINGS_ICON_SIZE   28U /* 图标外接尺寸，两行严格一致。 */
+#define APP_UI_SETTINGS_ICON_GAP    14U /* 图标与文案之间的留白。 */
+#define APP_UI_SETTINGS_ICON_OFFSET 28U /* 图标距选中框左边的固定偏移，切语言不移动。 */
+#define APP_UI_LANG_TEXT_CY        104U /* 语言子页两列文字的垂直中心，与 MODE 框中心一致。 */
+/* 语言子页专用选中框：比模式页更宽以容纳 English，两列中心内移留出屏幕边距。 */
+#define APP_UI_LANG_BOX_W          112U
+#define APP_UI_LANG_BOX_RADIUS     20U
+
+/**
+ * @brief  计算设置主页第 item 项选中框左上角 Y。
+ * @param  item：0=充电模式，1=语言切换。
+ * @retval 选中框顶部 Y 坐标。
+ */
+static int16_t AppUI_SettingsBoxY(uint8_t item)
+{
+  return (int16_t)(APP_UI_SETTINGS_BOX_Y0 + (uint16_t)item * APP_UI_SETTINGS_ITEM_STEP);
+}
+
+/**
+ * @brief  计算语言子页第 index 列的水平中心 X（左中文、右 English）。
+ * @param  index：0=中文，1=English。
+ * @retval 该列水平中心 X。
+ */
+static uint16_t AppUI_LangCenterX(uint8_t index)
+{
+  return (index == 0U) ? 96U : 224U;
+}
+
+/**
+ * @brief  把语言枚举换算为语言子页的列号（0=左列中文，1=右列 English）。
+ * @param  language：UI_LANG_CN 或 UI_LANG_EN。
+ * @retval 列号 0 或 1。
+ * @note   UI_LANG_EN=0、UI_LANG_CN=1 与左右列顺序相反，所有绘制与光标比较都经此转换，
+ *         避免把列号直接传给 UI_LanguageSet() 导致选中文出英文、选英文出中文。
+ */
+static uint8_t AppUI_LangColumn(uint8_t language)
+{
+  return (language == UI_LANG_CN) ? 0U : 1U;
+}
+
+/**
+ * @brief  提交设置主页整页命令：上下两项「充电模式 / 语言切换」，选中项橙色圆角框。
+ * @param  无。
+ * @retval 1 表示全部命令已入队，0 表示队列满需保留整页脏标志。
+ * @note   两个图标直接取「分组 22」设计稿裁图的 1bit 点阵，尺寸同为 28x28，
+ *         icon_x 固定在橙框左侧偏移 28 像素，icon_y 与各自文字垂直居中：
+ *         上下两项图标严格对齐，中英文切换时图标坐标绝不动，只有文字宽度变化。
+ */
+static uint8_t AppUI_DrawSettingsMain(void)
+{
+  uint8_t accepted = 1U;
+  uint8_t item;
+  UI_LangId ids[2] = {UI_LANG_SETTINGS_CHARGE_MODE, UI_LANG_SETTINGS_LANGUAGE};
+  int16_t box_x = (int16_t)((LCD_WIDTH - APP_UI_SETTINGS_BOX_W) / 2U);
+  int16_t icon_x = (int16_t)(box_x + APP_UI_SETTINGS_ICON_OFFSET);
+  int16_t text_x = (int16_t)(icon_x + APP_UI_SETTINGS_ICON_SIZE + APP_UI_SETTINGS_ICON_GAP);
+
+  for (item = 0U; item < 2U; item++)
+  {
+    int16_t box_y = AppUI_SettingsBoxY(item);
+    uint16_t text_h = UI_LangHeight(ids[item], 2U, 1U);
+    int16_t icon_y = (int16_t)(box_y + ((APP_UI_SETTINGS_BOX_H - APP_UI_SETTINGS_ICON_SIZE) / 2U));
+    int16_t text_y = (int16_t)(box_y + ((APP_UI_SETTINGS_BOX_H - (int16_t)text_h) / 2U));
+
+    /* 橙色选中框只画当前项，随后绘制设计稿图标与文案。 */
+    if (item == s_settings_item)
+    {
+      accepted &= UI_DrawRoundRectOutline(box_x, box_y, APP_UI_SETTINGS_BOX_W,
+                                          APP_UI_SETTINGS_BOX_H,
+                                          APP_UI_SETTINGS_BOX_RADIUS,
+                                          APP_UI_MODE_BOX_LINE, UI_COLOR_ORANGE);
+    }
+    if (item == 0U)
+    {
+      accepted &= UI_DrawBitmapScaledGradientTint(&s_ui_icon_GRID, icon_x, icon_y,
+                                                  APP_UI_SETTINGS_ICON_SIZE,
+                                                  APP_UI_SETTINGS_ICON_SIZE,
+                                                  UI_COLOR_TEXT);
+    }
+    else
+    {
+      accepted &= UI_DrawBitmapScaledGradientTint(&s_ui_icon_GLOBE, icon_x, icon_y,
+                                                  APP_UI_SETTINGS_ICON_SIZE,
+                                                  APP_UI_SETTINGS_ICON_SIZE,
+                                                  UI_COLOR_TEXT);
+    }
+    accepted &= UI_LangDraw(ids[item], text_x, text_y, 2U, 1U, UI_COLOR_TEXT);
+  }
+
+  s_settings_drawn_item = s_settings_item;
+  return accepted;
+}
+
+/**
+ * @brief  只移动设置主页橙色选中框：旧框恢复渐变背景，新框刷橙色。
+ * @param  无。
+ * @retval 1 表示无需重绘或命令全部入队成功，0 表示队列满需重试。
+ */
+static uint8_t AppUI_DrawSettingsMainCursor(void)
+{
+  uint8_t accepted = 1U;
+  int16_t box_x = (int16_t)((LCD_WIDTH - APP_UI_SETTINGS_BOX_W) / 2U);
+  uint8_t old_item;
+  uint8_t new_item;
+
+  if (s_settings_drawn_item == s_settings_item) return 1U;
+  if (s_settings_drawn_item >= 2U) return AppUI_DrawSettingsMain();
+
+  old_item = s_settings_drawn_item;
+  new_item = s_settings_item;
+  accepted &= UI_DrawRoundRectStroke(box_x, AppUI_SettingsBoxY(old_item),
+                                     APP_UI_SETTINGS_BOX_W, APP_UI_SETTINGS_BOX_H,
+                                     APP_UI_SETTINGS_BOX_RADIUS, APP_UI_MODE_BOX_LINE,
+                                     0U, 1U);
+  accepted &= UI_DrawRoundRectStroke(box_x, AppUI_SettingsBoxY(new_item),
+                                     APP_UI_SETTINGS_BOX_W, APP_UI_SETTINGS_BOX_H,
+                                     APP_UI_SETTINGS_BOX_RADIUS, APP_UI_MODE_BOX_LINE,
+                                     UI_COLOR_ORANGE, 0U);
+  if (accepted != 0U)
+  {
+    s_settings_drawn_item = new_item;
+  }
+  return accepted;
+}
+
+/**
+ * @brief  提交语言子页整页命令：居中「双击选择」提示 + 「中文 / English」双列，选中项橙色框。
+ * @param  无。
+ * @retval 1 表示全部命令已入队，0 表示队列满需保留整页脏标志。
+ * @note   两列标签固定为「中文」和 "English"，不随当前界面语言改变；只有橙色框随选择移动。
+ *         两列使用同款微软雅黑 1bit 点阵（同为 24px 墨迹高、y=3..26 同水平线），
+ *         明显大于顶部 12px 灰色提示，在 112x80 橙框内水平垂直居中。
+ */
+static uint8_t AppUI_DrawLanguagePage(void)
+{
+  uint8_t accepted = 1U;
+  uint8_t index;
+  const UI_IndexedImage *const labels[2] = {&s_ui_LANG_OPT_CN, &s_ui_LANG_OPT_EN};
+
+  /* 顶部灰色操作提示，与模式页位置、字号保持一致。 */
+  accepted &= UI_LangDrawCentered(UI_LANG_MODE_HINT, (int16_t)(LCD_WIDTH / 2U), 23,
+                                  2U, 1U, UI_COLOR_MUTED);
+
+  for (index = 0U; index < 2U; index++)
+  {
+    uint16_t center = AppUI_LangCenterX(index);
+    uint16_t bx = (uint16_t)(center - (APP_UI_LANG_BOX_W / 2U));
+    const UI_IndexedImage *image = labels[index];
+
+    if (AppUI_LangColumn(s_language_sel) == index)
+    {
+      accepted &= UI_DrawRoundRectOutline((int16_t)bx, (int16_t)APP_UI_MODE_BOX_Y,
+                                          APP_UI_LANG_BOX_W, APP_UI_MODE_BOX_H,
+                                          APP_UI_LANG_BOX_RADIUS, APP_UI_MODE_BOX_LINE,
+                                          UI_COLOR_ORANGE);
+    }
+    accepted &= UI_DrawBitmapScaledGradientTint(image,
+                                                (int16_t)(center - (image->width / 2U)),
+                                                (int16_t)(APP_UI_LANG_TEXT_CY -
+                                                          (image->height / 2U)),
+                                                image->width, image->height,
+                                                UI_COLOR_TEXT);
+  }
+
+  s_language_drawn_sel = s_language_sel;
+  return accepted;
+}
+
+/**
+ * @brief  只移动语言子页橙色选中框：旧框恢复渐变背景，新框刷橙色。
+ * @param  无。
+ * @retval 1 表示无需重绘或命令全部入队成功，0 表示队列满需重试。
+ */
+static uint8_t AppUI_DrawLanguageCursor(void)
+{
+  uint8_t accepted = 1U;
+  uint8_t old_index;
+  uint8_t new_index;
+
+  if (s_language_drawn_sel == s_language_sel) return 1U;
+  if (s_language_drawn_sel > UI_LANG_CN) return AppUI_DrawLanguagePage();
+
+  old_index = AppUI_LangColumn(s_language_drawn_sel);
+  new_index = AppUI_LangColumn(s_language_sel);
+  accepted &= UI_DrawRoundRectStroke((int16_t)(AppUI_LangCenterX(old_index) -
+                                               (APP_UI_LANG_BOX_W / 2U)),
+                                     (int16_t)APP_UI_MODE_BOX_Y,
+                                     APP_UI_LANG_BOX_W, APP_UI_MODE_BOX_H,
+                                     APP_UI_LANG_BOX_RADIUS, APP_UI_MODE_BOX_LINE,
+                                     0U, 1U);
+  accepted &= UI_DrawRoundRectStroke((int16_t)(AppUI_LangCenterX(new_index) -
+                                               (APP_UI_LANG_BOX_W / 2U)),
+                                     (int16_t)APP_UI_MODE_BOX_Y,
+                                     APP_UI_LANG_BOX_W, APP_UI_MODE_BOX_H,
+                                     APP_UI_LANG_BOX_RADIUS, APP_UI_MODE_BOX_LINE,
+                                     UI_COLOR_ORANGE, 0U);
+  if (accepted != 0U)
+  {
+    s_language_drawn_sel = s_language_sel;
+  }
+  return accepted;
+}
+
 /**
  * @brief  提交齿轮设置提示页命令：代码绘制的齿轮图标 + 居中长按提示。
  * @param  无。
@@ -630,15 +1225,12 @@ static uint8_t AppUI_DrawGearPage(void)
   uint8_t accepted = 1U; /* 聚合齿轮图形和提示文字的入队结果。 */
   const int16_t cx = 160;/* 齿轮圆心 X，屏幕水平居中。 */
   const int16_t cy = 58; /* 齿轮圆心 Y，位于屏幕垂直居中位置偏上。 */
-  uint16_t tw;           /* 提示文字像素宽度，用于水平居中。 */
-
   /* 绘制参考 UI 风格的亮橙色空心描边齿轮，外轮廓半径 40，整体直径约 80 像素。 */
   accepted &= UI_DrawGearIcon(cx, cy, 40U, UI_COLOR_HEX(0xFF5A1F));
 
-  /* 齿轮下方居中显示灰色英文长按提示（与参考 UI 的灰色说明文字一致）。 */
-  tw = UI_TextWidth("HOLD 2S TO SETTINGS", 2U);
-  accepted &= UI_DrawTextGradient((int16_t)((LCD_WIDTH - tw) / 2U), 112,
-                                  "HOLD 2S TO SETTINGS", 2U, UI_COLOR_HEX(0x8C8C8C));
+  /* 齿轮下方居中显示灰色长按提示：英文 2 倍 5x7 ASCII / 中文 198x22 位图。 */
+  accepted &= UI_LangDrawCentered(UI_LANG_GEAR_HINT, (int16_t)(LCD_WIDTH / 2U), 110,
+                                  2U, 1U, UI_COLOR_HEX(0x8C8C8C));
   return accepted; /* 调用者只在返回 1 时清除整页脏标志。 */
 }
 
@@ -653,7 +1245,7 @@ static uint8_t AppUI_DrawOverTempValue(void)
   char text[12];                 /* 温度文本缓冲，UI 接口会立即复制内容。 */
   uint16_t value;                /* 温度绝对值，AppUI_FormatDecimal() 只接受无符号值。 */
   uint8_t index;                 /* 当前写入位置，用于负号和尾部补空格。 */
-  const char *level_text;        /* 等级文字：警告或严重。 */
+  UI_LangId level_id;            /* 等级文案编号：警告或严重。 */
   uint16_t level_color;          /* 等级文字和温度数值共用的强调色。 */
   uint8_t accepted = 1U;         /* 聚合温度与等级两条命令的入队结果。 */
 
@@ -669,14 +1261,14 @@ static uint8_t AppUI_DrawOverTempValue(void)
   text[index] = '\0'; /* 以字符串结束符收尾。 */
 
   /* 60~75°C 用黄色警告，达到 75°C 后改用红色严重提示。 */
-  level_text = (s_overtemp_last_level >= (uint8_t)NTC_LEVEL_PROTECT)
-                 ? "CRITICAL" : "WARNING";
+  level_id = (s_overtemp_last_level >= (uint8_t)NTC_LEVEL_PROTECT)
+               ? UI_LANG_OVERTEMP_CRITICAL : UI_LANG_OVERTEMP_WARNING;
   level_color = (s_overtemp_last_level >= (uint8_t)NTC_LEVEL_PROTECT)
                   ? UI_COLOR_RED : UI_COLOR_YELLOW;
 
-  /* 温度数值两倍字号，等级文字一倍字号，均左对齐在标题下方。 */
+  /* 温度数值两倍字号，等级文字按当前语言绘制，均左对齐在标题下方。 */
   accepted &= UI_DrawTextGradient(134, 88, text, 2U, level_color);
-  accepted &= UI_DrawTextGradient(134, 112, level_text, 1U, level_color);
+  accepted &= UI_LangDraw(level_id, 134, 108, 1U, 1U, level_color);
   return accepted;
 }
 
@@ -697,149 +1289,320 @@ static uint8_t AppUI_DrawOverTemp(void)
   accepted &= UI_DrawFillRect(64, 64, 8U, 44U, UI_COLOR_ORANGE);
   /* 球部为实心橙色圆，与管身底部重叠形成完整温度计。 */
   accepted &= UI_DrawFillCircle(68, 110, 14U, UI_COLOR_ORANGE);
-  /* 右侧白色大字标题；字库仅 ASCII，用英文替代设计稿中文。 */
-  accepted &= UI_DrawTextGradient(134, 56, "OVER TEMP", 3U, UI_COLOR_TEXT);
+  /* 右侧白色大字标题：英文 3 倍 / 中文 144x26 位图，位置固定 (134,54)。 */
+  accepted &= UI_LangDraw(UI_LANG_OVERTEMP_TITLE, 134, 54, 3U, 1U, UI_COLOR_TEXT);
   /* 标题下方显示实时温度与等级。 */
   accepted &= AppUI_DrawOverTempValue();
   return accepted; /* 调用者只在返回 1 时清除整页脏标志。 */
 }
 
 /**
- * @brief  提交充电页单个物理端口的详情命令：徽标 + 充电时长框 + 功率圆环 + 协议框。
+ * @brief  提交详情页左上橙色端口徽标。
+ * @param  无；使用 s_detail_port 选择 C1、C2 或 A1。
+ * @retval 1 表示命令已入队，0 表示端口越界或入队失败。
+ */
+static uint8_t AppUI_DrawDetailBadge(void)
+{
+  static const char *const port_names[APP_UI_PORT_COUNT] = {"C1", "C2", "A1"}; /* 端口固定名称。 */
+  uint8_t accepted = 1U; /* 聚合入队结果。 */
+  uint16_t nw;           /* 端口名文本宽度。 */
+
+  /* 端口下标越界时不生成详情命令。 */
+  if (s_detail_port >= APP_UI_PORT_COUNT) return 0U;
+
+  /* 先用渐变背景覆盖徽标区域，便于切换端口时局部重绘。 */
+  accepted &= UI_DrawGradientRect(26, 14, 54U, 54U);
+  /* 左上圆形端口徽标：橙底白字，圆心 (53,41)、半径 23，对应设计稿 A1 圆。 */
+  accepted &= UI_DrawDetailCircle(53, 41, 23U, UI_COLOR_ORANGE);
+  nw = UI_TextWidthEx(port_names[s_detail_port], 5U, 2U); /* 2.5 倍字号，约 17px 高。 */
+  accepted &= UI_DrawTextEx((int16_t)(53 - (nw / 2U)), 33, port_names[s_detail_port],
+                            5U, 2U, UI_COLOR_WHITE, UI_COLOR_ORANGE);
+  return accepted;
+}
+
+/**
+ * @brief  提交详情页右上充电时长框的静态底板（白色圆角描边 + TIME + min）。
+ * @param  无。
+ * @retval 1 表示命令已入队，0 表示入队失败。
+ * @note   仅在整页绘制时出现；分钟数变化时只调用 AppUI_DrawDetailTime() 刷新数字槽位，
+ *         描边、时长标签和单位始终静止不动。
+ *         所有文字底线统一对齐 y=48：中文 17px 点阵墨迹在槽内 y=1..15（绘制 y=33），
+ *         英文 "TIME" / "MIN" 与数字均为 2 倍大写（14px 高，绘制 y=35），
+ *         故中文标签与英文标签、数字三者字面底线完全齐平，数字不再偏上。
+ *         单位固定左对齐到 263，数字右边界固定为 253（间距 10px，不再与单位挤在一起）。
+ */
+static uint8_t AppUI_DrawDetailTimeFrame(void)
+{
+  uint8_t accepted = 1U; /* 聚合入队结果。 */
+  /* 中文点阵墨迹自带 1px 上留白，ASCII 2 倍字模顶格，按语言补偿 2px 使底线同为 y=48。 */
+  int16_t text_y = (UI_LanguageGet() == UI_LANG_CN) ? 33 : 35;
+
+  accepted &= UI_DrawGradientRect(108, 15, 202U, 52U);
+  accepted &= UI_DrawDetailRoundRect(111, 18, 196U, 46U, 23U, 2U, UI_COLOR_WHITE);
+  accepted &= UI_LangDraw(UI_LANG_DETAIL_TIME, 118, text_y, 2U, 1U, UI_COLOR_WHITE);
+  accepted &= UI_LangDraw(UI_LANG_DETAIL_MINUTE, 263, text_y, 2U, 1U, UI_COLOR_WHITE);
+  return accepted;
+}
+
+/**
+ * @brief  提交详情页右上充电时长分钟数字，仅分钟数或插入状态变化时单独刷新。
+ * @param  无；使用 s_detail_port 指向的端口快照。
+ * @retval 1 表示命令已入队，0 表示端口越界或入队失败。
+ * @note   覆盖区 (204,28,55,24) 位于描边框内部，与标签「充电时长」（118..200）和
+ *         「分钟」单位（263..299）均不重叠；数字右对齐到 253，与单位留 10px 间距，
+ *         位数变化时单位不动。
+ */
+static uint8_t AppUI_DrawDetailTime(void)
+{
+  uint8_t accepted = 1U;          /* 聚合入队结果。 */
+  char num[8];                    /* 充电时长分钟数文本。 */
+  int16_t right_x = 253;          /* 数字右边界固定，与单位左侧留 10px 间距。 */
+
+  /* 端口下标越界时不生成详情命令。 */
+  if (s_detail_port >= APP_UI_PORT_COUNT) return 0U;
+
+  /* 只覆盖分钟数字槽位，白色描边、时长标签与单位一个字节都不改写。 */
+  accepted &= UI_DrawGradientRect(204, 28, 55U, 24U);
+  if ((s_ports[s_detail_port].status == APP_UI_PORT_ACTIVE) &&
+      (s_attach_valid[s_detail_port] != 0U))
+  {
+    uint32_t elapsed = HAL_GetTick() - s_attach_tick[s_detail_port]; /* 无符号差值自然处理回绕。 */
+    AppUI_FormatDecimal(num, elapsed / 60000U, 1U, 0U, 0); /* 分钟数（不附单位）。 */
+  }
+  else
+  {
+    num[0] = '-'; num[1] = '-'; num[2] = '\0'; /* 非充电占位。 */
+  }
+  /* y=35 使 2 倍数字墨迹底边落在 y=48，与中文「充电时长」「分钟」及英文 TIME/MIN 同水平线。 */
+  accepted &= UI_DrawTextGradientEx((int16_t)(right_x - UI_TextWidth(num, 2U)), 35, num,
+                                    2U, 1U, UI_COLOR_WHITE);
+  return accepted;
+}
+
+/**
+ * @brief  提交详情页左下圆心最大功率预算数字，仅预算变化时单独刷新。
+ * @param  无；使用 s_detail_port 指向的端口快照。
+ * @retval 1 表示命令已入队，0 表示端口越界或入队失败。
+ * @note   覆盖区 (25,102,56,20) 完全落在圆环中心孔（半径 30）内，不触碰橙色底环与白色弧带。
+ */
+static uint8_t AppUI_DrawDetailBudgetText(void)
+{
+  uint8_t accepted = 1U;          /* 聚合入队结果。 */
+  uint32_t budget_mw;             /* 该口可输出的最大功率预算，mW。 */
+  char text[16];                  /* 格式化暂存，UI 接口会立即复制内容。 */
+  uint16_t nw;                    /* 文本宽度暂存。 */
+
+  /* 端口下标越界时不生成详情命令。 */
+  if (s_detail_port >= APP_UI_PORT_COUNT) return 0U;
+  budget_mw = AppUI_PortBudgetMw(s_detail_port); /* 该口最大可输出功率（预算）。 */
+
+  if (budget_mw != 0U)
+  {
+    AppUI_FormatDecimal(text, budget_mw, 1000U, 0U, 'W'); /* 最大功率，整数 W。 */
+  }
+  else
+  {
+    text[0] = '-'; text[1] = '-'; text[2] = '\0'; /* 预算未生效时的占位。 */
+  }
+  nw = UI_TextWidthEx(text, 5U, 2U); /* 2.5 倍字号，对应设计稿 30W 的大小。 */
+  accepted &= UI_DrawGradientRect(25, 102, 56U, 20U);
+  accepted &= UI_DrawTextGradientEx((int16_t)(53 - (nw / 2U)), 104, text,
+                                    5U, 2U, UI_COLOR_WHITE);
+  return accepted;
+}
+
+/**
+ * @brief  提交详情页左下白色实际功率弧带，仅功率变化时单独刷新。
+ * @param  无；使用 s_detail_port 指向的端口快照。
+ * @retval 1 表示命令已入队，0 表示端口越界或入队失败。
+ * @note   使用 UI_DrawDetailArc 按行分段只改写弧带像素，圆心数字和橙色底环完全不动。
+ */
+static uint8_t AppUI_DrawDetailArc(void)
+{
+  /* 端口下标越界时不生成详情命令。 */
+  if (s_detail_port >= APP_UI_PORT_COUNT) return 0U;
+
+  return UI_DrawDetailArc(53, 112, 41U, AppUI_PortPercent(s_detail_port),
+                          UI_COLOR_ORANGE, UI_COLOR_WHITE);
+}
+
+/**
+ * @brief  提交详情页左下功率圆环整页绘制：橙色底环 + 白色实际功率弧 + 圆心预算数字。
+ * @param  无；使用 s_detail_port 指向的端口快照。
+ * @retval 1 表示命令已入队，0 表示端口越界或入队失败。
+ * @note   整页时用单次窗口画完圆环；后续功率/预算变化各自走独立槽位刷新。
+ */
+static uint8_t AppUI_DrawDetailRing(void)
+{
+  uint8_t accepted = 1U;          /* 聚合入队结果。 */
+
+  /* 端口下标越界时不生成详情命令。 */
+  if (s_detail_port >= APP_UI_PORT_COUNT) return 0U;
+
+  /* 覆盖圆环外接区域（外半径 41），与上下左右分区互不重叠。 */
+  accepted &= UI_DrawGradientRect(8, 67, 90U, 90U);
+  accepted &= UI_DrawDetailRing(53, 112, 41U, 30U, AppUI_PortPercent(s_detail_port),
+                                UI_COLOR_ORANGE, UI_COLOR_WHITE);
+  accepted &= AppUI_DrawDetailBudgetText();
+  return accepted;
+}
+
+/**
+ * @brief  提交详情页右下协议框的描边底板，仅在整页绘制时调用。
+ * @param  无。
+ * @retval 1 表示命令已入队，0 表示入队失败。
+ * @note   数值刷新只覆盖框内的三个互不重叠文本槽位，不触碰此处描边。
+ */
+static uint8_t AppUI_DrawDetailProtoFrame(void)
+{
+  uint8_t accepted = 1U; /* 聚合入队结果。 */
+
+  accepted &= UI_DrawGradientRect(108, 103, 202U, 52U);
+  accepted &= UI_DrawDetailRoundRect(111, 106, 196U, 46U, 23U, 2U, UI_COLOR_WHITE);
+  return accepted;
+}
+
+/**
+ * @brief  提交详情页右下协议名槽位（无协议显示 NONE）。
+ * @param  无。
+ * @retval 1 表示命令已入队，0 表示入队失败。
+ * @note   仅覆盖 x=120..171 的渐变背景，与电压/电流槽位 x=172..298 互不重叠。
+ *         无协议时中文「无」/ 英文 "NONE" 使用 52x22 统一槽位，
+ *         绘制 y=118 即字面 y=122..135，与 PPS/QC 及右侧电压电流 2 倍数字严格同水平线。
+ */
+static uint8_t AppUI_DrawDetailProtoText(void)
+{
+  uint8_t accepted = 1U; /* 聚合入队结果。 */
+
+  accepted &= UI_DrawGradientRect(120, 118, 52U, 22U);
+  if (AppUI_HasDetailProtocol() != 0U)
+  {
+    /* 协议名为 PPS/QC 等通用缩写，两种语言一致，字面 y=122..135。 */
+    accepted &= UI_DrawTextGradientEx(123, 122, AppUI_DetailProtocolText(),
+                                      2U, 1U, UI_COLOR_WHITE);
+  }
+  else
+  {
+    /* 无协议时按语言显示 "NONE" 或中文「无」位图，字面同为 y=122..135。 */
+    accepted &= UI_LangDraw(UI_LANG_DETAIL_NONE, 123, 118, 2U, 1U, UI_COLOR_WHITE);
+  }
+  return accepted;
+}
+
+/**
+ * @brief  提交详情页右下实际输出电压/电流组合槽位（0.1V / 0.1A），两数间始终保持固定留白。
+ * @param  无；使用 s_detail_port 指向的端口快照。
+ * @retval 1 表示命令已入队，0 表示端口越界或入队失败。
+ * @note   仅覆盖 x=172..297 的渐变背景，与协议槽位 x=120..171 互不重叠；
+ *         两数按整体右对齐 x=295 排版，中间固定留 12px。电压由 5.2V 增到 18.0V/20.0V 时
+ *         电压整体左移，电流仍贴右边界，二者始终不挤在一起；
+ *         若出现超宽组合（超过槽宽 120px）则两数同步降为 3/2 倍字号，保证绝不重叠。
+ */
+#define APP_UI_DETAIL_VI_X      172U  /* 电压+电流组合槽左边界，紧贴协议槽右侧。 */
+#define APP_UI_DETAIL_VI_WIDTH  126U  /* 组合槽宽度，覆盖 172..297。 */
+#define APP_UI_DETAIL_VI_RIGHT  295U  /* 电流右对齐边界，距圆角描边内侧留 10px。 */
+#define APP_UI_DETAIL_VI_GAP    12U   /* 电压与电流之间固定留白，像素。 */
+
+static uint8_t AppUI_DrawDetailVI(void)
+{
+  const AppUI_PortSnapshot *port; /* 当前聚焦端口的显示快照。 */
+  uint8_t accepted = 1U;          /* 聚合入队结果。 */
+  uint8_t scale = 2U;             /* 字号放大分子，超宽时降为 3/2 倍。 */
+  uint8_t scale_div = 1U;         /* 字号分母。 */
+  uint16_t gap = APP_UI_DETAIL_VI_GAP; /* 两数固定留白。 */
+  uint16_t vw;                    /* 电压文本宽度。 */
+  uint16_t aw;                    /* 电流文本宽度，非 ACTIVE 时为 0。 */
+  uint16_t pair_w;                /* 两数加留白的总宽。 */
+  int16_t text_x;                 /* 电压起点。 */
+  int16_t current_x;              /* 电流起点。 */
+  int16_t text_y;                 /* 按字号垂直居中于 122..135 槽。 */
+  char vtext[12];                 /* 电压文本。 */
+  char atext[12];                 /* 电流文本。 */
+
+  /* 端口下标越界时不生成详情命令。 */
+  if (s_detail_port >= APP_UI_PORT_COUNT) return 0U;
+  port = &s_ports[s_detail_port];
+
+  if (port->status == APP_UI_PORT_ACTIVE)
+  {
+    /* 三路统一显示实测输出电压/电流（0.1V / 0.1A），不使用 PD 请求值。 */
+    AppUI_FormatDecimal(vtext, port->voltage_mv, 1000U, 1U, 'V');
+    AppUI_FormatDecimal(atext, port->current_ma, 1000U, 1U, 'A');
+  }
+  else
+  {
+    vtext[0] = '-'; vtext[1] = '-'; vtext[2] = '\0';
+    atext[0] = '\0';
+  }
+
+  vw = UI_TextWidthEx(vtext, scale, scale_div);
+  aw = UI_TextWidthEx(atext, scale, scale_div);
+  pair_w = (uint16_t)(vw + aw + gap);
+  /* 极端超宽时同步缩小两数字号，仍保证留 8px 且不出槽。 */
+  if ((pair_w > 120U) && (scale_div == 1U))
+  {
+    scale = 3U;
+    scale_div = 2U;
+    gap = 8U;
+    vw = UI_TextWidthEx(vtext, scale, scale_div);
+    aw = UI_TextWidthEx(atext, scale, scale_div);
+    pair_w = (uint16_t)(vw + aw + gap);
+  }
+  current_x = (int16_t)(APP_UI_DETAIL_VI_RIGHT - aw);
+  text_x = (int16_t)(current_x - (int16_t)gap - (int16_t)vw);
+  text_y = (int16_t)(122U + ((14U - (7U * scale) / scale_div) / 2U));
+
+  accepted &= UI_DrawGradientRect(APP_UI_DETAIL_VI_X, 118,
+                                  APP_UI_DETAIL_VI_WIDTH, 22U);
+  accepted &= UI_DrawTextGradientEx(text_x, text_y, vtext, scale, scale_div, UI_COLOR_WHITE);
+  if (atext[0] != '\0')
+  {
+    accepted &= UI_DrawTextGradientEx(current_x, text_y, atext, scale, scale_div, UI_COLOR_WHITE);
+  }
+  return accepted;
+}
+
+/**
+ * @brief  提交单个物理端口的充电详情页完整命令，严格对齐「分组 10」设计稿。
  * @param  无；使用 s_detail_port 选择 C1、C2 或 A1。
  * @retval 1 表示全部命令已入队，0 表示当前不是详情视图或入队失败。
- * @note   每次重绘都整块重画，避免新旧文本长度不同留下残影。
- * @note   A1 没有 PD 请求：协议框显示 DPDM 解码结果（QC/FCP/SCP/AFC/PE），数值区域保持 --。
+ * @note   布局按设计稿 1800x1044 等比缩放至 320x170：左上橙色圆徽标 + 右上充电时长框，
+ *         左下橙色整圈圆环（内嵌白色实际功率弧、圆心显示该口最大功率）+ 右下协议框。
+ *         整页绘制时按分区调用，后续局部刷新只重绘指纹变化的单个数值槽位。
  */
 static uint8_t AppUI_DrawChargeDetail(void)
 {
-  static const char *const port_names[APP_UI_PORT_COUNT] = {"C1", "C2", "A1"}; /* 端口固定名称。 */
-  const AppUI_PortSnapshot *port; /* 当前聚焦端口的显示快照。 */
-  uint8_t index;                  /* 端口快照下标。 */
-  uint8_t accepted = 1U;          /* 聚合所有命令的入队结果。 */
-  uint8_t percent;                /* 圆环填充百分比。 */
-  char text[16];                  /* 格式化暂存，UI 接口会立即复制内容。 */
-  char vtext[12];                 /* 请求电压文本。 */
-  char atext[12];                 /* 请求电流文本。 */
-  char num[8];                    /* 充电时长分钟数文本。 */
-  uint8_t have_time;              /* 是否存在有效充电时长。 */
-  int16_t ring_cx = 46;           /* 圆环圆心 X。 */
-  int16_t ring_cy = 120;          /* 圆环圆心 Y。 */
+  uint8_t accepted = 1U; /* 聚合各分区的入队结果。 */
 
-  /* 端口下标越界时不生成详情命令。 */
-  if (s_detail_port >= APP_UI_PORT_COUNT)
-  {
-    return 0U;
-  }
-  index = s_detail_port; /* 0=C1，1=C2，2=A1。 */
-  port = &s_ports[index];
-  percent = AppUI_PortPercent(index); /* 功率占预算的比例。 */
-
-  /* 左上圆形端口徽标：橙底白字。 */
-  accepted &= UI_DrawFillCircle(40, 38, 24U, UI_COLOR_ORANGE);
-  {
-    uint16_t nw = UI_TextWidth(port_names[index], 2U); /* 徽标文字宽度。 */
-    accepted &= UI_DrawText((int16_t)(40 - (nw / 2U)), 31, port_names[index], 2U,
-                            UI_COLOR_TEXT, UI_COLOR_ORANGE);
-  }
-
-  /* 右上充电时长框（白色圆角描边）。 */
-  accepted &= UI_DrawRoundRectOutline(96, 14, 212U, 46U, 23U, 2U, UI_COLOR_TEXT);
-  accepted &= UI_DrawTextGradient(110, 30, "TIME", 1U, UI_COLOR_MUTED);
-  have_time = 0U;
-  /* 仅在线且已记录插入时刻时显示真实时长，否则显示 --。 */
-  if ((port->status == APP_UI_PORT_ACTIVE) && (s_attach_valid[index] != 0U))
-  {
-    uint32_t elapsed = HAL_GetTick() - s_attach_tick[index]; /* 无符号差值自然处理回绕。 */
-    have_time = 1U;
-    AppUI_FormatDecimal(num, elapsed / 60000U, 1U, 0U, 0); /* 分钟数（无单位）。 */
-    accepted &= UI_DrawTextGradient(198, 24, num, 2U, UI_COLOR_TEXT);
-    {
-      uint16_t nw = UI_TextWidth(num, 2U); /* 数字宽度，用于紧接单位。 */
-      accepted &= UI_DrawTextGradient((int16_t)(198 + nw + 4), 30, "min", 1U, UI_COLOR_MUTED);
-    }
-  }
-  if (have_time == 0U)
-  {
-    accepted &= UI_DrawTextGradient(198, 24, "--", 2U, UI_COLOR_MUTED);
-  }
-
-  /* 左下功率圆环，中心显示当前功率。 */
-  accepted &= UI_DrawPowerRingGradient(ring_cx, ring_cy, 40U, 31U, percent,
-                                       UI_COLOR_ORANGE, UI_COLOR_TRACK);
-  if (port->status == APP_UI_PORT_ACTIVE)
-  {
-    /* A1 使用 100mW 量化，保留一位小数；C1/C2 仍显示整数 W。 */
-    AppUI_FormatDecimal(text, port->power_mw, 1000U,
-                        (index == APP_UI_PORT_A1) ? 1U : 0U, 'W');
-  }
-  else
-  {
-    text[0] = '-'; text[1] = '-'; text[2] = '\0'; /* 非在线端口占位。 */
-  }
-  {
-    uint16_t tw = UI_TextWidth(text, 2U); /* 功率文本宽度。 */
-    accepted &= UI_DrawTextGradient((int16_t)(ring_cx - (tw / 2U)),
-                                    (int16_t)(ring_cy - 7), text, 2U,
-                                    (port->status == APP_UI_PORT_ACTIVE) ? UI_COLOR_TEXT : UI_COLOR_MUTED);
-  }
-
-  /* 右下协议框（白色圆角描边），显示协议与请求电压/电流。 */
-  accepted &= UI_DrawRoundRectOutline(96, 80, 212U, 54U, 27U, 2U, UI_COLOR_TEXT);
-  if (port->status == APP_UI_PORT_ACTIVE)
-  {
-    const char *proto = (port->protocol != NULL) ? port->protocol : "NONE"; /* 协议名称。 */
-    accepted &= UI_DrawTextGradient(110, 96, proto, 2U, UI_COLOR_CYAN);
-    if (index != APP_UI_PORT_A1)
-    {
-      /* C1/C2：显示 PD 协商得到的请求电压和电流。 */
-      AppUI_FormatDecimal(vtext, port->requested_voltage_mv, 1000U, 1U, 'V'); /* 请求电压。 */
-      AppUI_FormatDecimal(atext, port->requested_current_ma, 1000U, 1U, 'A'); /* 请求电流。 */
-      accepted &= UI_DrawTextGradient(158, 96, vtext, 2U, UI_COLOR_TEXT);
-      {
-        uint16_t vw = UI_TextWidth(vtext, 2U); /* 电压文本宽度。 */
-        accepted &= UI_DrawTextGradient((int16_t)(158 + vw + 8), 96, atext, 2U, UI_COLOR_TEXT);
-      }
-    }
-    else
-    {
-      /* A1：只有 DPDM 协议，没有 PD 请求值，数值区域保持 -- 不伪造数据。 */
-      accepted &= UI_DrawTextGradient(158, 96, "--", 2U, UI_COLOR_MUTED);
-    }
-  }
-  else
-  {
-    /* 非在线端口没有有效的协议和协商数据：错误显示 ERROR，空闲显示 ---- 和 --。 */
-    const char *proto = (port->status == APP_UI_PORT_ERROR) ? "ERROR" : "----";
-    accepted &= UI_DrawTextGradient(110, 96, proto, 2U, UI_COLOR_MUTED);
-    accepted &= UI_DrawTextGradient(158, 96, "--", 2U, UI_COLOR_MUTED);
-  }
-
-  return accepted; /* 返回整批入队结果，实际 SPI 绘制由 UI_DrawProcess() 完成。 */
+  accepted &= AppUI_DrawDetailBadge();
+  accepted &= AppUI_DrawDetailTimeFrame();
+  accepted &= AppUI_DrawDetailTime();
+  accepted &= AppUI_DrawDetailRing();
+  accepted &= AppUI_DrawDetailProtoFrame();
+  accepted &= AppUI_DrawDetailProtoText();
+  accepted &= AppUI_DrawDetailVI();
+  return accepted;
 }
 
 /**
  * @brief  页面切换或首次初始化时提交一次完整页面绘制批次。
  * @param  无。
  * @retval 1 表示整页命令全部被接受，0 表示至少一个命令未能入队。
- * @note   启动页和空闲页使用纯黑，充电相关页面使用黑色到深棕色渐变。
+ * @note   仅开机 Logo 动画页使用纯黑，其余页面统一使用黑色到深棕色渐变。
  *         这里只形成队列命令；调用者清除脏标志后，LCD 仍可能尚未开始绘制。
  */
 static uint8_t AppUI_DrawCurrentPage(void)
 {
   uint8_t accepted = 1U; /* 背景和页面控件共同组成一个不可静默丢弃的整页批次。 */
 
-  /* 齿轮页、模式页、充电相关页面和过温页共用黑色到深棕色渐变背景。 */
-  if ((s_page == APP_UI_PAGE_GEAR) || (s_page == APP_UI_PAGE_MODE) ||
-      (s_page == APP_UI_PAGE_CHARGE) || (s_page == APP_UI_PAGE_POWER) ||
-      (s_page == APP_UI_PAGE_DETAIL) || (s_page == APP_UI_PAGE_OVERTEMP))
+  /* 仅开机 Logo 动画页保留纯黑背景；其余页面统一使用同一套黑到深棕渐变背景。 */
+  if (s_page == APP_UI_PAGE_BOOT)
   {
-    accepted &= UI_DrawGradientRect(0, 0, LCD_WIDTH, LCD_HEIGHT);
+    accepted &= UI_DrawFillRect(0, 0, LCD_WIDTH, LCD_HEIGHT, 0x0000U);
   }
   else
   {
-    /* 启动页与空闲页以纯黑命令覆盖整屏，清除上一页面内容。 */
-    accepted &= UI_DrawFillRect(0, 0, LCD_WIDTH, LCD_HEIGHT, 0x0000U);
+    accepted &= UI_DrawGradientRect(0, 0, LCD_WIDTH, LCD_HEIGHT);
   }
 
   /* 背景之后再按页面类型追加控件命令，保持最终绘制层次。 */
@@ -860,13 +1623,23 @@ static uint8_t AppUI_DrawCurrentPage(void)
       accepted &= AppUI_DrawGearPage();
       break;
 
+    case APP_UI_PAGE_SETTINGS_MAIN:
+      /* 设置主页：上下两项「充电模式/语言切换」，按临时选择高亮。 */
+      accepted &= AppUI_DrawSettingsMain();
+      break;
+
     case APP_UI_PAGE_MODE:
       /* 模式页按当前临时选择生成高亮选项。 */
       accepted &= AppUI_DrawSettings();
       break;
 
+    case APP_UI_PAGE_LANGUAGE:
+      /* 语言子页：「中文/English」两列，按临时选择高亮。 */
+      accepted &= AppUI_DrawLanguagePage();
+      break;
+
     case APP_UI_PAGE_CHARGE:
-      /* 充电主页：总功率、吉祥物和活动条。 */
+      /* 充电主页：英文标题、闪电、心宝和 1/4~4/4 循环进度条。 */
       accepted &= AppUI_DrawChargeHome();
       break;
 
@@ -907,11 +1680,15 @@ void AppUI_Init(void)
   s_ui_ready = 0U;                       /* 初始化完成前禁止 Process 和按键绘图。 */
   s_page = APP_UI_PAGE_BOOT;             /* 每次系统启动都从启动 Logo 页开始。 */
   s_mascot_frame = 0U;                   /* 吉祥物从第 0 帧开始。 */
-  s_activity_phase = 0U;                 /* 活动条相位归零。 */
+  s_charge_bar_step = 1U;                /* 充电进度条从 1/4 档开始循环。 */
   s_boot_icon_level = 0U; /* 首次全屏绘制保持纯黑，150ms 后再开始图形淡入。 */
   s_boot_text_width = 0U;                /* 初始不显示 Logo 文字。 */
   s_settings_mode = POWER_ALLOCATOR_MODE_FULL; /* 模式页临时选项初始化为性能模式。 */
   s_settings_drawn_mode = 0xFFU;        /* 尚未绘制模式页，橙色框位置未知，等待整页提交时同步。 */
+  s_settings_item = 0U;                 /* 设置主页默认选中第一项「充电模式」。 */
+  s_settings_drawn_item = 0xFFU;        /* 尚未绘制设置主页，等待整页提交时同步。 */
+  s_language_sel = UI_LanguageGet();    /* 语言子页默认选中上电语言。 */
+  s_language_drawn_sel = 0xFFU;         /* 尚未绘制语言子页，等待整页提交时同步。 */
   s_detail_port = 0U;                    /* 详情页默认从 C1 开始。 */
   s_timeout_tick = 0U;                   /* 进入子页面时会重新写入当前 tick。 */
   s_overtemp_return_page = APP_UI_PAGE_IDLE; /* 过温页恢复后默认返回空闲页。 */
@@ -919,9 +1696,35 @@ void AppUI_Init(void)
   s_overtemp_last_level = (uint8_t)NTC_LEVEL_NORMAL; /* 初始温度等级为正常。 */
   s_dirty = APP_UI_DIRTY_FULL;           /* 请求首次整页黑屏和当前 Logo 状态入队。 */
 
+  /* 所有显示指纹先置为未同步哨兵，首次整页绘制成功后才同步为当前值。 */
+  s_power_bottom_fp = APP_UI_FP_INVALID;
+  s_power_row_bar_fp[APP_UI_PORT_C1] = APP_UI_FP_INVALID;
+  s_power_row_bar_fp[APP_UI_PORT_C2] = APP_UI_FP_INVALID;
+  s_power_row_bar_fp[APP_UI_PORT_A1] = APP_UI_FP_INVALID;
+  s_power_row_text_fp[APP_UI_PORT_C1] = APP_UI_FP_INVALID;
+  s_power_row_text_fp[APP_UI_PORT_C2] = APP_UI_FP_INVALID;
+  s_power_row_text_fp[APP_UI_PORT_A1] = APP_UI_FP_INVALID;
+  s_detail_badge_fp = APP_UI_FP_INVALID;
+  s_detail_time_fp = APP_UI_FP_INVALID;
+  s_detail_budget_fp = APP_UI_FP_INVALID;
+  s_detail_arc_fp = APP_UI_FP_INVALID;
+  s_detail_volt_fp = APP_UI_FP_INVALID;
+  s_detail_current_fp = APP_UI_FP_INVALID;
+  s_detail_proto_text = NULL;
+
   /* 上电时没有有效采样，三个端口统一清零并置为空闲。 */
   for (i = 0U; i < APP_UI_PORT_COUNT; i++)
   {
+    s_pending_count[i] = 0U;                 /* 清除待稳定确认计数。 */
+    s_pending_port[i].status = APP_UI_PORT_IDLE; /* 候选快照初始为空闲。 */
+    s_pending_port[i].voltage_mv = 0U;
+    s_pending_port[i].current_ma = 0U;
+    s_pending_port[i].power_mw = 0U;
+    s_pending_port[i].requested_voltage_mv = 0U;
+    s_pending_port[i].requested_current_ma = 0U;
+    s_pending_port[i].protocol = NULL;
+    s_pending_port[i].requested_position = 0U;
+    s_pending_port[i].port_status_reg = 0U;
     s_ports[i].voltage_mv = 0U;              /* 清除电压快照。 */
     s_ports[i].current_ma = 0U;              /* 清除电流快照。 */
     s_ports[i].power_mw = 0U;                /* 清除功率快照。 */
@@ -948,7 +1751,7 @@ void AppUI_Init(void)
   s_boot_hold_start_tick = 0U; /* 等完整 Logo 真正绘制完成后再开始停留计时。 */
   s_last_logo_tick = now;             /* Logo 刷新间隔从初始化时刻起算。 */
   s_last_mascot_tick = now;           /* 防止后续首次换帧使用未初始化时间。 */
-  s_last_activity_tick = now;         /* 活动条使用同一时间基准。 */
+  s_last_charge_bar_tick = now;         /* 进度条换档使用同一时间基准。 */
   s_ui_ready = 1U;                    /* 至此才允许状态机生成绘图命令。 */
   /* LCD 和绘图队列均已就绪，首屏固定从 BOOT 页开始。 */
   APP_LOG_INFO("[UI] init ok, page=BOOT\r\n");
@@ -1016,8 +1819,9 @@ static uint8_t AppUI_FilterDisplaySample(uint8_t index, const HY5334_Data *data,
  * @param  data   拆分后的端口数据，可为 NULL；仅有效且已接入时采用数值。
  * @param  status 本次读取或 ADC 拆分状态，用于区分未接入、有效和错误。
  * @retval 无。
- * @note   ACTIVE 数值最多每2秒更新一次；插入、拔出和错误状态立即更新。
- *         PORT=0但电气采样有效时，每2秒输出[UI] preview，不改变真实端口状态。
+ * @note   屏幕数值无固定刷新周期：量化显示值变化时需连续稳定 APP_UI_STABLE_SAMPLES 次才上屏；
+ *         插入、拔出、错误、协议等离散状态立即刷新，数值完全不变时绝不重绘。
+ *         PORT=0但电气采样有效时，每2秒输出[UI] preview，仅用于串口调试，不改变真实端口状态。
  */
 static void AppUI_UpdateSnapshot(uint8_t index, const HY5334_Data *data,
                                  HY5334_Status status)
@@ -1026,7 +1830,8 @@ static void AppUI_UpdateSnapshot(uint8_t index, const HY5334_Data *data,
   AppUI_PortSnapshot filtered;/* 保存滤波量化结果，也可用于PORT=0时的纯串口预览。 */
   uint8_t numeric_valid = 0U; /* 1=本次存在有效电气采样，不要求PORT解码必须有效。 */
   uint8_t filter_mask;        /* 当前端口在滤波初始化掩码中的位。 */
-  uint32_t now;               /* 本次状态与显示时间判断共用的系统毫秒值。 */
+  uint8_t discrete_changed;   /* 1=状态/协议/请求档位等离散字段变化，需立即刷新。 */
+  uint32_t now;               /* 本次状态、时长与预览日志共用的系统毫秒值。 */
 
   /* 忽略越界端口，防止写入滤波数组和显示数组之外。 */
   if (index >= APP_UI_PORT_COUNT) return;
@@ -1081,9 +1886,9 @@ static void AppUI_UpdateSnapshot(uint8_t index, const HY5334_Data *data,
     s_filter_ready_mask &= (uint8_t)~filter_mask;
   }
 
-  /* 当前采样无法进入真实ACTIVE画面时，每2秒打印一次同算法的显示预览。 */
+  /* 当前采样无法进入真实ACTIVE画面时，每2秒打印一次同算法的显示预览（仅串口日志）。 */
   if ((numeric_valid != 0U) && (updated.status != APP_UI_PORT_ACTIVE) &&
-      ((now - s_preview_tick[index]) >= APP_UI_DISPLAY_REFRESH_MS))
+      ((now - s_preview_tick[index]) >= APP_UI_PREVIEW_LOG_MS))
   {
     s_preview_tick[index] = now;
     APP_LOG_INFO("[UI] preview %c%u V=%lu.%luV I=%lu.%luA P=%luW\r\n",
@@ -1096,26 +1901,40 @@ static void AppUI_UpdateSnapshot(uint8_t index, const HY5334_Data *data,
                  (unsigned long)(filtered.power_mw / 1000U));
   }
 
-  /* 量化值、协议和状态均未变化时保持原画面，也不重复输出显示日志。 */
-  if ((updated.voltage_mv == s_ports[index].voltage_mv) &&
-      (updated.current_ma == s_ports[index].current_ma) &&
-      (updated.power_mw == s_ports[index].power_mw) &&
-      (updated.requested_voltage_mv == s_ports[index].requested_voltage_mv) &&
-      (updated.requested_current_ma == s_ports[index].requested_current_ma) &&
-      (updated.requested_position == s_ports[index].requested_position) &&
-      (updated.protocol == s_ports[index].protocol) &&
-      (updated.status == s_ports[index].status))
+  /* 屏幕可见字段与当前显示完全一致时保持原画面，不产生任何刷新。 */
+  if (AppUI_SnapshotDisplayEqual(&updated, &s_ports[index]) != 0U)
   {
+    s_pending_count[index] = 0U;
     return;
   }
 
-  /* ACTIVE 的数值变化受2秒死区限制；状态变化绕过该限制并立即显示。 */
-  if ((updated.status == APP_UI_PORT_ACTIVE) &&
-      (s_ports[index].status == APP_UI_PORT_ACTIVE) &&
-      ((now - s_display_tick[index]) < APP_UI_DISPLAY_REFRESH_MS))
+  /* 离散状态（插入/拔出/错误/协议/请求档位）变化立即上屏；
+     纯数值变化需连续稳定 APP_UI_STABLE_SAMPLES 次采样一致，避免小幅抖动引起反复刷屏。
+     这里没有固定刷新周期：数值稳定且等于当前显示时不会触发刷新。 */
+  discrete_changed = ((updated.status != s_ports[index].status) ||
+                      (updated.protocol != s_ports[index].protocol) ||
+                      (updated.requested_position != s_ports[index].requested_position)) ?
+                     1U : 0U;
+  if (discrete_changed == 0U)
   {
-    return;
+    /* 候选与本次采样不同则重新计数，相同则累加连续一致次数。 */
+    if (AppUI_SnapshotDisplayEqual(&updated, &s_pending_port[index]) == 0U)
+    {
+      s_pending_port[index] = updated;
+      s_pending_count[index] = 1U;
+    }
+    else if (s_pending_count[index] < APP_UI_STABLE_SAMPLES)
+    {
+      s_pending_count[index] = (uint8_t)(s_pending_count[index] + 1U);
+    }
+    /* 未达到稳定次数，或候选已回到当前显示值，均不刷新。 */
+    if ((s_pending_count[index] < APP_UI_STABLE_SAMPLES) ||
+        (AppUI_SnapshotDisplayEqual(&s_pending_port[index], &s_ports[index]) != 0U))
+    {
+      return;
+    }
   }
+  s_pending_count[index] = 0U;
 
   /* 记录或清除本口充电时长起点：进入 ACTIVE 开始计时，离开 ACTIVE 清零。 */
   if (updated.status == APP_UI_PORT_ACTIVE)
@@ -1133,7 +1952,6 @@ static void AppUI_UpdateSnapshot(uint8_t index, const HY5334_Data *data,
   }
 
   s_ports[index] = updated;          /* 用一次结构体赋值替换完整显示快照。 */
-  s_display_tick[index] = now;       /* 记录本次实际显示变化的时间。 */
   s_dirty |= APP_UI_DIRTY_DATA;      /* 仅请求 UI 重绘，不修改原始采样和业务数据。 */
 
   /* 打印的就是屏幕量化后的同一组数值，便于直接对照串口与LCD。 */
@@ -1248,8 +2066,10 @@ static uint8_t AppUI_NextChargingPort(uint8_t current)
  * @brief  处理单键短按、双击和长按映射来的页面事件。
  * @param  event：NEXT 单击、SELECT 双击、SETTINGS 长按。
  * @retval 无。
- * @note   空闲体系：空闲页单击进齿轮页；齿轮页长按满2秒进模式页；
- *         模式页单击切换、双击确认并保存、长按屏蔽。
+ * @note   空闲体系：空闲页单击进齿轮页；齿轮页长按满2秒进设置主页；
+ *         设置主页单击上下切换「充电模式/语言切换」、双击进对应子页；
+ *         模式页单击切换三模式、双击确认保存并回空闲页；
+ *         语言子页单击切换「中文/English」、双击确认并回空闲页；长按均屏蔽。
  * @note   齿轮页长按必须开始于进入齿轮页 250ms 保护期之后，避免页面切换瞬间
  *         的残留低电平或显示干扰被误判为主动长按。
  *         充电体系循环：充电主页单击进总功率页；总功率页单击进第一个在充电的口详情；
@@ -1291,12 +2111,11 @@ void AppUI_HandleEvent(AppUI_Event event)
         /* 只认可进入齿轮页保护期之后才新开始的按压，过滤切换瞬间的残留低电平。 */
         if ((int32_t)(press_tick - s_timeout_tick) >= (int32_t)APP_UI_GEAR_LONG_SETTLE_MS)
         {
-          s_settings_mode = PowerAllocator_GetSelectedMode(); /* 从已保存模式开始浏览。 */
-          s_page = APP_UI_PAGE_MODE;
-          s_timeout_tick = now;          /* 进入模式页重新开始计时。 */
+          s_settings_item = 0U;         /* 设置主页默认选中第一项「充电模式」。 */
+          s_page = APP_UI_PAGE_SETTINGS_MAIN;
+          s_timeout_tick = now;         /* 进入设置主页重新开始计时。 */
           s_dirty |= APP_UI_DIRTY_FULL;
-          APP_LOG_INFO("[UI] key=LONG page=MODE selected=%u\r\n",
-                       (unsigned int)s_settings_mode);
+          APP_LOG_INFO("[UI] key=LONG page=SETTINGS_MAIN\r\n");
         }
         else
         {
@@ -1305,6 +2124,38 @@ void AppUI_HandleEvent(AppUI_Event event)
                        (long)(press_tick - s_timeout_tick));
         }
       }
+      break;
+
+    case APP_UI_PAGE_SETTINGS_MAIN:
+      /* 设置主页：单击上下切换「充电模式/语言切换」，双击进入对应子页。 */
+      if (event == APP_UI_EVENT_NEXT)
+      {
+        s_settings_item ^= 1U;        /* 在两项之间往返切换。 */
+        s_timeout_tick = now;         /* 有效操作重置子页面超时计时。 */
+        s_dirty |= APP_UI_DIRTY_SETTINGS_SEL; /* 仅上下移动橙色选中框。 */
+        APP_LOG_INFO("[UI] key=SHORT settings_item=%u\r\n",
+                     (unsigned int)s_settings_item);
+      }
+      else if (event == APP_UI_EVENT_SELECT)
+      {
+        s_timeout_tick = now;
+        s_dirty |= APP_UI_DIRTY_FULL;
+        if (s_settings_item == 0U)
+        {
+          s_settings_mode = PowerAllocator_GetSelectedMode(); /* 从已保存模式开始浏览。 */
+          s_page = APP_UI_PAGE_MODE;
+          APP_LOG_INFO("[UI] key=DOUBLE page=MODE selected=%u\r\n",
+                       (unsigned int)s_settings_mode);
+        }
+        else
+        {
+          s_language_sel = UI_LanguageGet(); /* 从当前生效语言开始浏览。 */
+          s_page = APP_UI_PAGE_LANGUAGE;
+          APP_LOG_INFO("[UI] key=DOUBLE page=LANGUAGE lang=%u\r\n",
+                       (unsigned int)s_language_sel);
+        }
+      }
+      /* 长按在设置主页屏蔽，不做任何响应。 */
       break;
 
     case APP_UI_PAGE_MODE:
@@ -1332,6 +2183,28 @@ void AppUI_HandleEvent(AppUI_Event event)
                      (unsigned int)PowerAllocator_IsModePending());
       }
       /* 长按在模式页屏蔽，不做任何响应。 */
+      break;
+
+    case APP_UI_PAGE_LANGUAGE:
+      /* 语言子页：单击切换「中文/English」，双击确认语言并回空闲动画页。 */
+      if (event == APP_UI_EVENT_NEXT)
+      {
+        s_language_sel ^= 1U;         /* 0=UI_LANG_EN(English)，1=UI_LANG_CN(中文)。 */
+        s_timeout_tick = now;         /* 有效操作重置子页面超时计时。 */
+        s_dirty |= APP_UI_DIRTY_LANG_SEL; /* 仅左右移动橙色选中框。 */
+        APP_LOG_INFO("[UI] key=SHORT lang_sel=%u\r\n", (unsigned int)s_language_sel);
+      }
+      else if (event == APP_UI_EVENT_SELECT)
+      {
+        UI_LanguageSet(s_language_sel); /* 运行时切换整套界面语言。 */
+        s_page = APP_UI_PAGE_IDLE;      /* 确认后跳回空闲动画页。 */
+        s_mascot_frame = 0U;
+        s_last_mascot_tick = now;
+        s_dirty |= APP_UI_DIRTY_FULL;   /* 整页重绘，确保后续页面按新语言显示。 */
+        APP_LOG_INFO("[UI] key=DOUBLE lang=%u page=IDLE\r\n",
+                     (unsigned int)UI_LanguageGet());
+      }
+      /* 长按在语言子页屏蔽，不做任何响应。 */
       break;
 
     case APP_UI_PAGE_CHARGE:
@@ -1404,7 +2277,10 @@ void AppUI_HandleEvent(AppUI_Event event)
 void AppUI_Process(void)
 {
   uint32_t now;      /* 本轮统一使用的系统毫秒 tick，避免同一轮时间基准漂移。 */
+  uint32_t fp;       /* 局部刷新时与已显示指纹比较的临时值。 */
   uint8_t charging;  /* 本轮启动动画和页面切换共用的 ACTIVE 快照判断结果。 */
+  uint8_t row;       /* 总功率页逐行比较的行号。 */
+  uint8_t all_ok;    /* 本轮局部绘制命令是否全部入队成功。 */
   NTC_State ntc;     /* 本轮 NTC 温度状态副本，用于过温页进入、刷新和退出判断。 */
 
   /* LCD 初始化失败或尚未完成时，既不推进动画，也不访问绘图队列。 */
@@ -1511,9 +2387,9 @@ void AppUI_Process(void)
             /* 停留结束后才读取最新充电状态，决定进入空闲页还是充电页。 */
             s_page = (charging != 0U) ? APP_UI_PAGE_CHARGE : APP_UI_PAGE_IDLE; /* 按最新快照选择目标页。 */
             s_mascot_frame = 0U;          /* 新页面从吉祥物第 0 帧开始。 */
-            s_activity_phase = 0U;        /* 新充电页活动条从初始相位开始。 */
+            s_charge_bar_step = 1U;       /* 新充电页进度条从 1/4 档开始。 */
             s_last_mascot_tick = now;     /* 以页面切换时刻重新计算换帧间隔。 */
-            s_last_activity_tick = now;   /* 以页面切换时刻重新计算活动条间隔。 */
+            s_last_charge_bar_tick = now; /* 以页面切换时刻重新计算换档间隔。 */
             s_dirty |= APP_UI_DIRTY_FULL; /* 请求本轮后半段提交目标页整页命令。 */
             /* 启动 Logo 完整停留结束，记录实际进入的 IDLE 或 CHARGE 页。 */
             APP_LOG_INFO("[UI] boot done, page=%u\r\n", (unsigned int)s_page);
@@ -1536,7 +2412,8 @@ void AppUI_Process(void)
         if (charging == 0U) target = APP_UI_PAGE_IDLE; /* 已全部拔出则回空闲页。 */
       }
       else if ((target == APP_UI_PAGE_IDLE) || (target == APP_UI_PAGE_GEAR) ||
-               (target == APP_UI_PAGE_MODE))
+               (target == APP_UI_PAGE_SETTINGS_MAIN) ||
+               (target == APP_UI_PAGE_MODE) || (target == APP_UI_PAGE_LANGUAGE))
       {
         if (charging != 0U) target = APP_UI_PAGE_CHARGE; /* 充电中则回充电主页。 */
       }
@@ -1546,9 +2423,9 @@ void AppUI_Process(void)
       }
       s_page = target;               /* 恢复到与当前状态兼容的原页面。 */
       s_mascot_frame = 0U;           /* 动画从第 0 帧重新开始。 */
-      s_activity_phase = 0U;         /* 活动条相位复位。 */
+      s_charge_bar_step = 1U;        /* 进度条从 1/4 档重新开始。 */
       s_last_mascot_tick = now;      /* 重置吉祥物换帧计时。 */
-      s_last_activity_tick = now;    /* 重置活动条计时。 */
+      s_last_charge_bar_tick = now;  /* 重置进度条换档计时。 */
       s_timeout_tick = now;          /* 重新计算子页面自动返回时间。 */
       s_dirty |= APP_UI_DIRTY_FULL;  /* 整页覆盖过温页。 */
       APP_LOG_INFO("[UI] overtemp exit, page=%u\r\n", (unsigned int)s_page);
@@ -1575,13 +2452,14 @@ void AppUI_Process(void)
   /* 空闲体系检测到 ACTIVE 时自动进入充电主页。 */
   else if ((charging != 0U) &&
            ((s_page == APP_UI_PAGE_IDLE) || (s_page == APP_UI_PAGE_GEAR) ||
-            (s_page == APP_UI_PAGE_MODE)))
+            (s_page == APP_UI_PAGE_SETTINGS_MAIN) ||
+            (s_page == APP_UI_PAGE_MODE) || (s_page == APP_UI_PAGE_LANGUAGE)))
   {
     /* 设备插入优先于设置流程：未确认的临时模式直接丢弃。 */
     s_page = APP_UI_PAGE_CHARGE;      /* 进入充电默认主页。 */
-    s_activity_phase = 0U;            /* 活动条从初始相位开始。 */
+    s_charge_bar_step = 1U;           /* 进度条从 1/4 档开始。 */
     s_last_mascot_tick = now;         /* 重置吉祥物计时。 */
-    s_last_activity_tick = now;       /* 重置活动条计时。 */
+    s_last_charge_bar_tick = now;     /* 重置进度条换档计时。 */
     s_dirty |= APP_UI_DIRTY_FULL;     /* 整页覆盖当前空闲体系页面。 */
     APP_LOG_INFO("[UI] attach detected, page=CHARGE\r\n");
   }
@@ -1593,13 +2471,16 @@ void AppUI_Process(void)
     /* 充电主页、总功率页、详情页全部统一回到空闲动画。 */
     s_page = APP_UI_PAGE_IDLE;        /* 切换到空闲动画页。 */
     s_mascot_frame = 0U;              /* 空闲动画从第 0 帧开始。 */
-    s_activity_phase = 0U;            /* 清除不再显示的活动相位。 */
+    s_charge_bar_step = 1U;           /* 进度条复位，等待下次进入充电页。 */
     s_last_mascot_tick = now;         /* 重置空闲动画换帧计时。 */
     s_dirty |= APP_UI_DIRTY_FULL;     /* 安排完整空闲页覆盖旧页面。 */
     APP_LOG_INFO("[UI] all detached, page=IDLE\r\n");
   }
   /* 空闲体系子页面10秒无有效操作自动返回空闲主页；屏蔽按键不刷新计时。 */
-  else if (((s_page == APP_UI_PAGE_GEAR) || (s_page == APP_UI_PAGE_MODE)) &&
+  else if (((s_page == APP_UI_PAGE_GEAR) ||
+            (s_page == APP_UI_PAGE_SETTINGS_MAIN) ||
+            (s_page == APP_UI_PAGE_MODE) ||
+            (s_page == APP_UI_PAGE_LANGUAGE)) &&
            ((now - s_timeout_tick) >= APP_UI_IDLE_SUBPAGE_TIMEOUT_MS))
   {
     s_page = APP_UI_PAGE_IDLE;     /* 空闲体系子页面超时回到空闲动画。 */
@@ -1608,16 +2489,21 @@ void AppUI_Process(void)
     s_dirty |= APP_UI_DIRTY_FULL;  /* 整页重绘。 */
     APP_LOG_INFO("[UI] idle-sub timeout 10s, page=%u\r\n", (unsigned int)s_page);
   }
-  /* 充电体系子页面10秒无有效操作自动返回充电主页；屏蔽按键不刷新计时。 */
+  /* 【临时停用】充电体系子页面（总功率页/详情页）10秒无操作自动返回充电主页：
+     当前正在修改充电详情页各页面，先停掉自动跳转，页面只靠单击循环切换
+     （CHARGE → POWER → DETAIL → 下一个在充电口 → CHARGE）。
+     详情页改完后把下面 #if 0 / #endif 去掉即可恢复原超时逻辑。 */
+#if 0
   else if (((s_page == APP_UI_PAGE_POWER) || (s_page == APP_UI_PAGE_DETAIL)) &&
            ((now - s_timeout_tick) >= APP_UI_CHARGE_SUBPAGE_TIMEOUT_MS))
   {
     s_page = APP_UI_PAGE_CHARGE;   /* 充电体系子页面超时回到充电主页。 */
     s_last_mascot_tick = now;      /* 重置吉祥物计时。 */
-    s_last_activity_tick = now;    /* 重置活动条计时。 */
+    s_last_charge_bar_tick = now;    /* 重置进度条换档计时。 */
     s_dirty |= APP_UI_DIRTY_FULL;  /* 整页重绘。 */
     APP_LOG_INFO("[UI] charge-sub timeout 10s, page=%u\r\n", (unsigned int)s_page);
   }
+#endif
 
   /* 吉祥物在空闲主页和充电主页推进；总功率页和详情页不播放动画。 */
   if (((s_page == APP_UI_PAGE_IDLE) || (s_page == APP_UI_PAGE_CHARGE)) &&
@@ -1628,13 +2514,20 @@ void AppUI_Process(void)
     s_dirty |= APP_UI_DIRTY_MASCOT; /* 仅记录局部刷新请求，本轮稍后才会入队。 */
   }
 
-  /* 活动条只在充电主页运行，进入总功率页或详情页后不再推进。 */
+  /* 充电进度条只在充电主页循环 1/4->2/4->3/4->4/4，进入子页面后停止推进。 */
   if ((s_page == APP_UI_PAGE_CHARGE) &&
-      ((now - s_last_activity_tick) >= APP_UI_ACTIVITY_PERIOD_MS))
+      ((now - s_last_charge_bar_tick) >= APP_UI_CHARGE_BAR_PERIOD_MS))
   {
-    s_last_activity_tick = now; /* 记录本次活动相位推进时刻。 */
-    s_activity_phase = (uint16_t)(s_activity_phase + APP_UI_ACTIVITY_STEP); /* 相位自然按 16 位回绕。 */
-    s_dirty |= APP_UI_DIRTY_ACTIVITY; /* 请求提交最新相位，尚不代表已经绘制。 */
+    s_last_charge_bar_tick = now; /* 记录本次换档时刻。 */
+    s_charge_bar_step = (uint8_t)((s_charge_bar_step % APP_UI_CHARGE_BAR_STEPS) + 1U); /* 1..4 循环。 */
+    s_dirty |= APP_UI_DIRTY_CHARGE_BAR; /* 请求提交最新档位，尚不代表已经绘制。 */
+  }
+
+  /* 详情页充电时长只在分钟数真正变化时请求局部重绘，不产生固定周期刷新。 */
+  if ((s_page == APP_UI_PAGE_DETAIL) &&
+      (AppUI_DetailTimeFingerprint() != s_detail_time_fp))
+  {
+    s_dirty |= APP_UI_DIRTY_DATA; /* 仅置脏，下面的分区指纹会把它限制为分钟数字槽位局部刷新。 */
   }
 
   /* 上一批命令若仍在渲染，就只保留刚更新的快照和脏标志，本轮不再追加命令。 */
@@ -1649,6 +2542,8 @@ void AppUI_Process(void)
       /* 整页命令全部入队成功后才清脏；动态文本已复制，图片仍引用只读素材。 */
       /* 清零只表示本批命令已被队列接受，不表示 LCD 已完成实际绘制。 */
       s_dirty = 0U;
+      /* 整页已包含当前全部内容，同步显示指纹，避免后续把未变化的区域重复重绘。 */
+      AppUI_SyncDisplayFingerprints();
     }
     /* 无论成功还是失败都先返回；失败时 FULL 会保留，下一轮继续重试。 */
     return;
@@ -1682,53 +2577,149 @@ void AppUI_Process(void)
       /* 空闲页没有其他局部控件，直接结束分支。 */
       break;
 
-    /* 充电主页只重绘总功率、吉祥物和活动条三个动态区域。 */
+    /* 充电主页只重绘心宝帧和 1/4~4/4 进度条两个动态区域，其余保持静止。 */
     case APP_UI_PAGE_CHARGE:
-      /* 数据变化时只覆盖总功率大字区域，静态标签保持不变。 */
-      if (((s_dirty & APP_UI_DIRTY_DATA) != 0U) &&
-          (AppUI_DrawTotalPower() != 0U))
-      {
-        /* 清 DATA 仅表示命令已入队，实际 SPI 绘制在下一轮进行。 */
-        s_dirty &= (uint8_t)~APP_UI_DIRTY_DATA;
-      }
+      /* 充电主页不显示采样数值，DATA 脏位直接丢弃。 */
+      s_dirty &= (uint8_t)~APP_UI_DIRTY_DATA;
       /* 吉祥物帧变化且命令入队成功后，清除对应的 MASCOT 脏标志。 */
       if (((s_dirty & APP_UI_DIRTY_MASCOT) != 0U) &&
           (AppUI_DrawMascot() != 0U))
       {
         s_dirty &= (uint8_t)~APP_UI_DIRTY_MASCOT;
       }
-      /* 活动条相位变化且命令入队成功后，清除 ACTIVITY 脏标志。 */
-      if (((s_dirty & APP_UI_DIRTY_ACTIVITY) != 0U) &&
-          (AppUI_DrawActivity() != 0U))
+      /* 进度条档位变化且命令入队成功后，清除 CHARGE_BAR 脏标志。 */
+      if (((s_dirty & APP_UI_DIRTY_CHARGE_BAR) != 0U) &&
+          (AppUI_DrawChargeBar() != 0U))
       {
-        s_dirty &= (uint8_t)~APP_UI_DIRTY_ACTIVITY;
+        s_dirty &= (uint8_t)~APP_UI_DIRTY_CHARGE_BAR;
       }
       break;
 
-    /* 总功率页数据变化时重绘总功率和三路明细，静态标题保持不变。 */
+    /* 总功率页按槽位比较指纹：徽标、橙点与「总功率」静态不动，只刷变化的进度条或数字。 */
     case APP_UI_PAGE_POWER:
-      if (((s_dirty & APP_UI_DIRTY_DATA) != 0U) &&
-          (AppUI_DrawChargeData() != 0U))
+      if ((s_dirty & APP_UI_DIRTY_DATA) != 0U)
       {
-        s_dirty &= (uint8_t)~APP_UI_DIRTY_DATA;
+        all_ok = 1U;
+        for (row = 0U; row < APP_UI_PORT_COUNT; row++)
+        {
+          /* 该行进度条：仅填充百分比变化时局部刷新。 */
+          fp = AppUI_PowerRowBarFingerprint(row);
+          if (fp != s_power_row_bar_fp[row])
+          {
+            if (AppUI_DrawChargeRowBar(row) != 0U)
+            {
+              s_power_row_bar_fp[row] = fp;
+            }
+            else
+            {
+              all_ok = 0U; /* 队列满时保留 DATA 脏位，下一轮继续。 */
+            }
+          }
+          /* 该行右侧功率数字：仅显示文本变化时局部刷新。 */
+          fp = AppUI_PowerRowTextFingerprint(row);
+          if (fp != s_power_row_text_fp[row])
+          {
+            if (AppUI_DrawChargeRowText(row) != 0U)
+            {
+              s_power_row_text_fp[row] = fp;
+            }
+            else
+            {
+              all_ok = 0U;
+            }
+          }
+        }
+        /* 底部已用/总预算数字：仅任一数值变化时局部刷新。 */
+        fp = AppUI_PowerBottomFingerprint();
+        if (fp != s_power_bottom_fp)
+        {
+          if (AppUI_DrawChargeBottom() != 0U)
+          {
+            s_power_bottom_fp = fp;
+          }
+          else
+          {
+            all_ok = 0U;
+          }
+        }
+        if (all_ok != 0U) s_dirty &= (uint8_t)~APP_UI_DIRTY_DATA;
       }
       /* 总功率页不播放动画，丢弃对应脏位。 */
-      s_dirty &= (uint8_t)~(APP_UI_DIRTY_MASCOT | APP_UI_DIRTY_ACTIVITY);
+      s_dirty &= (uint8_t)~(APP_UI_DIRTY_MASCOT | APP_UI_DIRTY_CHARGE_BAR);
       break;
 
-    /* 充电口详情页只重绘数值、协议和状态区域。 */
+    /* 详情页四个分区各自比较指纹，只重绘真正变化的区域。 */
     case APP_UI_PAGE_DETAIL:
-      if (((s_dirty & APP_UI_DIRTY_DATA) != 0U) &&
-          (AppUI_DrawChargeDetail() != 0U))
+      if ((s_dirty & APP_UI_DIRTY_DATA) != 0U)
       {
-        s_dirty &= (uint8_t)~APP_UI_DIRTY_DATA;
+        all_ok = 1U;
+        /* 左上端口徽标：仅切换查看端口时变化。 */
+        fp = AppUI_DetailBadgeFingerprint();
+        if (fp != s_detail_badge_fp)
+        {
+          if (AppUI_DrawDetailBadge() != 0U) s_detail_badge_fp = fp;
+          else all_ok = 0U;
+        }
+        /* 右上充电时长：仅分钟数变化时刷新数字槽位，描边/TIME/min 保持静止。 */
+        fp = AppUI_DetailTimeFingerprint();
+        if (fp != s_detail_time_fp)
+        {
+          if (AppUI_DrawDetailTime() != 0U) s_detail_time_fp = fp;
+          else all_ok = 0U;
+        }
+        /* 左下圆环拆为圆心预算数字与白色实际功率弧：只刷新变化的一项。 */
+        fp = AppUI_DetailBudgetFingerprint();
+        if (fp != s_detail_budget_fp)
+        {
+          if (AppUI_DrawDetailBudgetText() != 0U) s_detail_budget_fp = fp;
+          else all_ok = 0U;
+        }
+        fp = AppUI_DetailArcFingerprint();
+        if (fp != s_detail_arc_fp)
+        {
+          if (AppUI_DrawDetailArc() != 0U) s_detail_arc_fp = fp;
+          else all_ok = 0U;
+        }
+        /* 右下协议框拆为协议名、电压+电流组合槽：任一数值变化才刷对应槽位，
+         * 组合槽两数始终按固定 12px 留白重排，避免大电压时与电流挤在一起。 */
+        if (AppUI_DetailProtocolText() != s_detail_proto_text)
+        {
+          if (AppUI_DrawDetailProtoText() != 0U)
+          {
+            s_detail_proto_text = AppUI_DetailProtocolText();
+          }
+          else all_ok = 0U;
+        }
+        {
+          uint32_t volt_fp = AppUI_DetailVoltFingerprint();
+          uint32_t current_fp = AppUI_DetailCurrentFingerprint();
+          if ((volt_fp != s_detail_volt_fp) || (current_fp != s_detail_current_fp))
+          {
+            if (AppUI_DrawDetailVI() != 0U)
+            {
+              s_detail_volt_fp = volt_fp;
+              s_detail_current_fp = current_fp;
+            }
+            else all_ok = 0U;
+          }
+        }
+        if (all_ok != 0U) s_dirty &= (uint8_t)~APP_UI_DIRTY_DATA;
       }
       /* 详情页不播放动画，丢弃对应脏位。 */
-      s_dirty &= (uint8_t)~(APP_UI_DIRTY_MASCOT | APP_UI_DIRTY_ACTIVITY);
+      s_dirty &= (uint8_t)~(APP_UI_DIRTY_MASCOT | APP_UI_DIRTY_CHARGE_BAR);
       break;
 
-    /* 齿轮页静态文字不刷新；模式页单击只局部移动橙色框，不整屏全刷。 */
+    /* 齿轮页静态文字不刷新；设置主页与两个子页单击只局部移动橙色框，不整屏全刷。 */
     case APP_UI_PAGE_GEAR:
+      break;
+
+    case APP_UI_PAGE_SETTINGS_MAIN:
+      if (((s_dirty & APP_UI_DIRTY_SETTINGS_SEL) != 0U) &&
+          (AppUI_DrawSettingsMainCursor() != 0U))
+      {
+        s_dirty &= (uint8_t)~APP_UI_DIRTY_SETTINGS_SEL;
+      }
+      s_dirty &= (uint8_t)~(APP_UI_DIRTY_MASCOT | APP_UI_DIRTY_CHARGE_BAR);
       break;
 
     case APP_UI_PAGE_MODE:
@@ -1738,8 +2729,17 @@ void AppUI_Process(void)
         /* 仅清除已入队的局部选中框脏标志；实际像素在下一轮 UI_DrawProcess() 发送。 */
         s_dirty &= (uint8_t)~APP_UI_DIRTY_MODE_SEL;
       }
-      /* 模式页不播放吉祥物和活动条，丢弃对应脏位。 */
-      s_dirty &= (uint8_t)~(APP_UI_DIRTY_MASCOT | APP_UI_DIRTY_ACTIVITY);
+      /* 模式页不播放吉祥物和进度条，丢弃对应脏位。 */
+      s_dirty &= (uint8_t)~(APP_UI_DIRTY_MASCOT | APP_UI_DIRTY_CHARGE_BAR);
+      break;
+
+    case APP_UI_PAGE_LANGUAGE:
+      if (((s_dirty & APP_UI_DIRTY_LANG_SEL) != 0U) &&
+          (AppUI_DrawLanguageCursor() != 0U))
+      {
+        s_dirty &= (uint8_t)~APP_UI_DIRTY_LANG_SEL;
+      }
+      s_dirty &= (uint8_t)~(APP_UI_DIRTY_MASCOT | APP_UI_DIRTY_CHARGE_BAR);
       break;
 
     /* 过温页只刷新温度数值和等级文字，温度计图标和标题保持不动。 */
@@ -1749,8 +2749,8 @@ void AppUI_Process(void)
       {
         s_dirty &= (uint8_t)~APP_UI_DIRTY_DATA; /* 命令入队成功后才清除数据脏标志。 */
       }
-      /* 过温页不播放吉祥物和活动条，丢弃对应脏位。 */
-      s_dirty &= (uint8_t)~(APP_UI_DIRTY_MASCOT | APP_UI_DIRTY_ACTIVITY);
+      /* 过温页不播放吉祥物和进度条，丢弃对应脏位。 */
+      s_dirty &= (uint8_t)~(APP_UI_DIRTY_MASCOT | APP_UI_DIRTY_CHARGE_BAR);
       break;
 
     /* 页面枚举损坏时安排一次空闲页整页恢复，不在异常分支直接绘图。 */

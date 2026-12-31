@@ -20,6 +20,7 @@ Build.log
 
 # 编辑器与临时文件
 .vscode/
+.screenshots/
 .u8_right_tmp.png
 Thumbs.db
 .DS_Store

@@ -418,9 +418,9 @@
               <FilePath>.\Src\ui_assets.c</FilePath>
             </File>
             <File>
-              <FileName>ui_indexed_assets.c</FileName>
+              <FileName>ui_lang_cn_assets.c</FileName>
               <FileType>1</FileType>
-              <FilePath>.\Src\ui_indexed_assets.c</FilePath>
+              <FilePath>.\Src\ui_lang_cn_assets.c</FilePath>
             </File>
             <File>
               <FileName>ui_boot_logo.c</FileName>
@@ -447,6 +447,16 @@
         <Group>
           <GroupName>BSP</GroupName>
           <Files>
+            <File>
+              <FileName>flash_loader.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\BSP\flash_loader.c</FilePath>
+            </File>
+            <File>
+              <FileName>flash_loader.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\BSP\flash_loader.h</FilePath>
+            </File>
             <File>
               <FileName>hy5534.c</FileName>
               <FileType>1</FileType>

@@ -21,7 +21,7 @@
 
 3. **接入主程序**
    - 修改 `Src/main.c`：在 `System_Init()` 后调用 `AppUI_Init()`，在主循环中每次调用 `AppUI_Process()`，保留现有 HY5334、Flash 测试和 10ms 延时。
-   - 不修改 `Src/py32f032_it.c`：当前 `SysTick_Handler()` 已调用 `HAL_IncTick()`，而 `lv_conf.h` 已使用 `HAL_GetTick()` 作为 LVGL 自定义时基，不再重复调用 `lv_tick_inc()`。
+   - 不修改 `Src/py32f032_it.c`：当前 `SysTick_Handler()` 已调用 `HAL_IncTick()`，而 `lv_conf.h` 已使用 `HAL_GetTick()` 作为 LVGL 自定义时基，不再重复调用 `lv_tick_inc()`。（此为该 LVGL 验证阶段的历史结论；后续无 LVGL 版本已在 `SysTick_Handler()` 增加 `BSP_TouchKey_SysTick()` 做 10ms 定时中断按键采样，见《按键与页面逻辑实现说明》。）
    - 不修改 `BSP/lcd.c`：现有 `lcd_draw_area()`、阻塞式 `lv_disp_flush()` 和 `lv_port_disp_init()` 已符合 LVGL 8.3 接口。
 
 4. **保持现有 Keil 源文件配置**

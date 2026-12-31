@@ -24,7 +24,7 @@ extern "C" {
 #define BSP_TOUCH_KEY_LONG_PRESS_MS       2000U /* 持续按下满2秒才上报长按；用于提示页进入设置。 */
 #define BSP_TOUCH_KEY_ABNORMAL_HOLD_MS    25000U /* 有效电平(Q高)超过 TTP233H-HA6 最长输出 16s(±35%，上限约21.6s)，判定硬件异常并复位状态机。 */
 
-/** 单触摸按键手势；每次主循环扫描最多返回一个事件。 */
+/** 单触摸按键手势；每次中断扫描最多产生一个事件。 */
 typedef enum
 {
   BSP_TOUCH_KEY_EVENT_NONE = 0, /* 没有完成的新手势。 */
@@ -42,12 +42,29 @@ typedef enum
 void BSP_TouchKey_Init(void);
 
 /**
- * @brief  在主循环中以约 10ms 周期扫描触摸按键。
+ * @brief  SysTick 每 1ms 调用一次，内部每 10ms 触发一次按键扫描。
  * @param  无。
- * @retval 本次扫描完成的短按、双击或长按事件，无事件时返回 NONE。
- * @note   本函数不绘图、不访问 I2C，调用者负责把事件分发给应用状态机。
+ * @retval 无。
+ * @note   由 SysTick_Handler 直接调用；扫描在中断内完成，只把手势和日志入队，
+ *         绝不做 printf、不绘图、不访问 I2C，与 LCD 阻塞 SPI 发送彻底解耦。
  */
-BSP_TouchKeyEvent BSP_TouchKey_Process(void);
+void BSP_TouchKey_SysTick(void);
+
+/**
+ * @brief  从手势队列取出一个已完成的事件，供主循环分发给应用状态机。
+ * @param  无。
+ * @retval BSP_TOUCH_KEY_EVENT_NONE 表示队列为空；否则返回一个完整手势。
+ * @note   单生产者（中断）单消费者（主循环），出队过程短暂关中断保护。
+ */
+BSP_TouchKeyEvent BSP_TouchKey_PopEvent(void);
+
+/**
+ * @brief  打印中断扫描期间缓存的按键边沿与手势日志，由主循环周期调用。
+ * @param  无。
+ * @retval 无。
+ * @note   把 printf 移出中断，避免串口阻塞拖慢 SysTick 时基。
+ */
+void BSP_TouchKey_FlushLogs(void);
 
 /**
  * @brief  读取当前（或最近一次）稳定按下的起始时间戳。

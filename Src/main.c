@@ -5,6 +5,7 @@
 #include "ntc.h"           /* 提供 NTC 温度采样、换算、阈值判断和状态查询接口。 */
 #include "power_allocator.h" /* 提供三口功率表、充电模式以及 PDO 功率应用接口。 */
 #include "touch_key.h"     /* 提供单触摸按键的短按、双击和长按手势扫描接口。 */
+#include "flash_loader.h"  /* 提供串口 bin 资源包 -> 外挂 Flash 的接收与写入状态机。 */
 
 /* 外挂 Flash 一次性自检开关：验证完成后改为 0，避免每次上电反复擦写同一扇区。 */
 #define APP_FLASH_SELFTEST_ENABLE   0
@@ -33,28 +34,27 @@ int main(void)
   /* 先统一初始化时钟、串口、HY5334、功率策略、按键、ADC、LCD 和 UI。 */
   System_Init();
 
-  /* 触摸扫描分频计数；主循环加快后仍保持原来的 10ms 按键扫描节拍。 */
-  uint8_t touch_divider = 0U;
-
   /* 上一次 NTC 温度采样的系统 tick，用于形成 500ms 采样周期。 */
   uint32_t ntc_last_tick = 0U;
 
   /* 固件的主循环永久运行，所有周期业务都在这里协作式调度。 */
   while (1)
   {
+#if BSP_FLASH_LOADER_ENABLED
+    /* 第零步：优先消费 USART1 DMA 收满的资源包数据块并写入外挂 Flash。
+     * 放在主循环最前面，避免后续 LCD 阻塞绘制拖慢消费导致 DMA 双缓冲溢出。
+     * 仅在 Inc/main.h 打开烧录开关时编译，日常调试时完全不参与主循环。 */
+    FlashLoader_Process();
+#endif
+
     /* 第一步：处理 HY5334 插拔事件、PDO 功率配置、完整采样和串口日志。 */
     APP_HY5334Process();
 
-    /* 每累计十次 1ms 主循环才扫描一次按键，保持原消抖、双击和长按时间不变。 */
-    touch_divider++;
-    if (touch_divider >= 10U)
-    {
-      touch_divider = 0U; /* 清零后重新累计下一个 10ms 触摸扫描周期。 */
-      /* 把短按、双击和长按手势分发给 UI；SPI 阻塞绘制期间本任务会同步等待。 */
-      APP_TouchKeyProcess();
-    }
+    /* 按键采样已在 SysTick 中断中严格按 10ms 执行，主循环只取事件并打印日志，
+     * 不再受空闲动画页阻塞 SPI 发送的影响。 */
+    APP_TouchKeyProcess();
 
-    /* 第二步：每 500ms 采集一次 NTC 温度，更新滤波值和过温等级。 */
+    /* 第二步：一次 每 500ms 采集NTC 温度，更新滤波值和过温等级。 */
     {
       uint32_t now_tick = HAL_GetTick(); /* 本轮统一时间戳，避免多次读取造成周期抖动。 */
       if ((now_tick - ntc_last_tick) >= 500U)
@@ -133,6 +133,11 @@ void System_Init(void)
   P25Q64_Init();
 #if APP_FLASH_SELFTEST_ENABLE
   APP_P25Q64SelfTest();  /* 上电验证外挂 Flash 的擦除、写入与回读。 */
+#endif
+#if BSP_FLASH_LOADER_ENABLED
+  /* 初始化串口 bin 资源包加载器（依赖 P25Q64_Init() 已完成芯片识别），
+   * 内部会调用 BSP_USART_StartRx() 打开 RX DMA；日常调试必须保持开关为 0。 */
+  FlashLoader_Init();
 #endif
 #endif
 
@@ -254,8 +259,11 @@ static void APP_P25Q64SelfTest(void)
  */
 static void APP_TouchKeyProcess(void)
 {
-  /* 每次主循环只取一个手势；驱动内部已完成消抖、双击窗口和长按判定。 */
-  BSP_TouchKeyEvent event = BSP_TouchKey_Process();
+  /* 先把中断期间缓存的边沿/手势日志打印出来，再取一个完成的手势分发。 */
+  BSP_TouchKeyEvent event;
+
+  BSP_TouchKey_FlushLogs();
+  event = BSP_TouchKey_PopEvent();
 
   /* 在这里统一完成“硬件手势 -> UI 语义”的转换，避免按键驱动依赖页面实现。 */
   switch (event)

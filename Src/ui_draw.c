@@ -26,12 +26,13 @@ typedef enum
   UI_COMMAND_BITMAP_SCALED, /* 索引图片最近邻缩放或左侧部分展开。 */
   UI_COMMAND_BITMAP_REGION, /* 原尺寸源列区域绘制，可带整数亮度。 */
   UI_COMMAND_POWER_RING,    /* 整数近似功率圆环。 */
-  UI_COMMAND_ACTIVITY_BAR,  /* 单条充电活动色块，不表示 SOC。 */
+  UI_COMMAND_DETAIL_RING,   /* 详情页橙色整圈 + 白色功率弧（页面渐变背景）。 */
   UI_COMMAND_FILL_CIRCLE,   /* 实心圆，圆外用页面渐变背景。 */
   UI_COMMAND_GEAR_ICON,     /* 齿轮设置图标：6 半圆缺口空心描边轮廓 + 空心轴孔圆环。 */
   UI_COMMAND_ROUND_RECT,    /* 圆角矩形描边，框内外均用页面渐变背景。 */
   UI_COMMAND_ROUND_BAR,     /* 两端半圆的进度条。 */
-  UI_COMMAND_ROUND_RECT_EDGE /* 仅改写圆角矩形描边带，框内文字和背景完全不动。 */
+  UI_COMMAND_ROUND_RECT_EDGE, /* 仅改写圆角矩形描边带，框内文字和背景完全不动。 */
+  UI_COMMAND_DETAIL_ARC      /* 仅改写详情页白色功率弧带，圆心数字与橙色底环完全不动。 */
 } UI_CommandType;
 
 /** 一个绘图命令的完整值拷贝；入队后不再依赖调用者的局部变量或字符串。 */
@@ -51,6 +52,7 @@ typedef struct
   uint8_t scale_div;             /* 文本放大分母，1 为整数倍，2 配合 scale=3 实现 1.5 倍。 */
   uint8_t source_x;              /* 原尺寸图片源区域起始列。 */
   uint8_t option1;               /* 渐变文本标志、图片亮度、圆环百分比或活动标志。 */
+  uint8_t flat_bg;               /* 非 0 时圆外/框内/环外使用纯黑背景，0 时使用页面渐变背景。 */
   char text[UI_DRAW_TEXT_CAPACITY]; /* 文本值拷贝，杜绝局部 text[] 生命周期问题。 */
 } UI_DrawCommand;
 
@@ -326,6 +328,17 @@ static uint16_t UI_GradientColorAt(int16_t x, int16_t y)
 
   /* 组合成 RGB565 返回。 */
   return (uint16_t)((r5 << 11) | (g6 << 5) | b5);
+}
+
+/**
+ * @brief  按命令背景模式取像素背景色：详情页为纯黑，其余页面为抖动渐变。
+ * @param  x,y 屏幕绝对坐标。
+ * @param  flat_bg 非 0 表示纯黑背景，0 表示页面渐变背景。
+ * @retval 对应背景的 RGB565 颜色。
+ */
+static uint16_t UI_BackgroundColorAt(int16_t x, int16_t y, uint8_t flat_bg)
+{
+  return (flat_bg != 0U) ? 0x0000U : UI_GradientColorAt(x, y);
 }
 
 /**
@@ -691,6 +704,16 @@ uint8_t UI_DrawText(int16_t x, int16_t y, const char *text, uint8_t scale,
 }
 
 /**
+ * @brief  入队纯色背景、支持分数倍缩放的文本。
+ * @retval 1 表示接受，0 表示队列满。
+ */
+uint8_t UI_DrawTextEx(int16_t x, int16_t y, const char *text, uint8_t scale,
+                      uint8_t scale_div, uint16_t foreground, uint16_t background)
+{
+  return UI_DrawTextInternal(x, y, text, scale, scale_div, foreground, background, 0U);
+}
+
+/**
  * @brief  入队按 scale/scale_div 缩放的渐变背景文本，支持 3/2 等分数倍字号。
  * @retval 1 表示接受，0 表示队列满。
  */
@@ -735,7 +758,8 @@ static uint8_t UI_DrawBitmapScaledPartial(const UI_IndexedImage *image,
                                           uint16_t source_width,
                                           uint16_t output_width,
                                           uint16_t output_height,
-                                          uint16_t background)
+                                          uint16_t background, uint8_t gradient_bg,
+                                          uint16_t foreground)
 {
   UI_DrawCommand command = {0}; /* 命令保存只读图片指针和全部缩放参数。 */
 
@@ -753,6 +777,8 @@ static uint8_t UI_DrawBitmapScaledPartial(const UI_IndexedImage *image,
   command.height = output_height;
   command.source_width = source_width;
   command.color1 = background;
+  command.color2 = foreground;  /* option1>=2 时作为非透明笔画的统一前景色。 */
+  command.option1 = gradient_bg; /* 0=纯色背景，1=渐变背景，2=4bit渐变+着色，3=1bit渐变+着色。 */
   return UI_QueuePush(&command);
 }
 
@@ -804,7 +830,7 @@ uint8_t UI_DrawBitmapPartial(const UI_IndexedImage *image, int16_t x, int16_t y,
   if (source_width > image->width) source_width = image->width;
   return UI_DrawBitmapScaledPartial(image, x, y, source_width,
                                     (uint16_t)(source_width * scale),
-                                    (uint16_t)(image->height * scale), background);
+                                    (uint16_t)(image->height * scale), background, 0U, 0U);
 }
 
 /**
@@ -817,7 +843,34 @@ uint8_t UI_DrawBitmapScaled(const UI_IndexedImage *image, int16_t x, int16_t y,
 {
   if (image == NULL) return 1U;
   return UI_DrawBitmapScaledPartial(image, x, y, image->width,
-                                    output_width, output_height, background);
+                                    output_width, output_height, background, 0U, 0U);
+}
+
+/**
+ * @brief  入队缩放索引图，透明像素逐像素取页面渐变背景（空闲页心宝动画用）。
+ * @retval 1 表示接受，0 表示队列满。
+ */
+uint8_t UI_DrawBitmapScaledGradient(const UI_IndexedImage *image, int16_t x, int16_t y,
+                                    uint16_t output_width, uint16_t output_height)
+{
+  if (image == NULL) return 1U;
+  return UI_DrawBitmapScaledPartial(image, x, y, image->width,
+                                    output_width, output_height, 0U, 1U, 0U);
+}
+
+/**
+ * @brief  入队缩放索引图，透明像素取页面渐变背景，非透明笔画统一按前景色着色。
+ * @retval 1 表示接受，0 表示队列满。
+ */
+uint8_t UI_DrawBitmapScaledGradientTint(const UI_IndexedImage *image, int16_t x, int16_t y,
+                                        uint16_t output_width, uint16_t output_height,
+                                        uint16_t foreground)
+{
+  if (image == NULL) return 1U;
+  /* option1=3 表示 1 位二值位图（每字节 8 像素，中文点阵专用），
+   * 透明位取渐变背景、笔画位统一用 foreground 着色。 */
+  return UI_DrawBitmapScaledPartial(image, x, y, image->width,
+                                    output_width, output_height, 0U, 3U, foreground);
 }
 
 /**
@@ -856,31 +909,6 @@ uint8_t UI_DrawPowerRing(int16_t center_x, int16_t center_y,
   command.color1 = active_color;
   command.color2 = track_color;
   command.color3 = background;
-  return UI_QueuePush(&command);
-}
-
-/**
- * @brief  入队单条充电活动指示条。
- * @retval 1 表示接受，0 表示队列满。
- */
-uint8_t UI_DrawActivityBar(int16_t x, int16_t y, uint16_t width, uint16_t height,
-                           uint16_t phase, uint8_t active, uint16_t active_color,
-                           uint16_t track_color)
-{
-  UI_DrawCommand command = {0}; /* 相位按值保存，动画后续推进不会改变已入队画面。 */
-
-  /* 空尺寸活动条直接视为处理完成。 */
-  if ((width == 0U) || (height == 0U)) return 1U;
-
-  command.type = UI_COMMAND_ACTIVITY_BAR;
-  command.x = x;
-  command.y = y;
-  command.width = width;
-  command.height = height;
-  command.source_width = phase;
-  command.option1 = active;
-  command.color1 = active_color;
-  command.color2 = track_color;
   return UI_QueuePush(&command);
 }
 
@@ -1045,6 +1073,104 @@ uint8_t UI_DrawPowerRingGradient(int16_t center_x, int16_t center_y,
 }
 
 /**
+ * @brief  入队详情页实心圆（端口徽标），圆外使用页面渐变背景。
+ * @retval 1 表示命令已接受，0 表示队列满。
+ */
+uint8_t UI_DrawDetailCircle(int16_t center_x, int16_t center_y,
+                            uint16_t radius, uint16_t color)
+{
+  UI_DrawCommand command = {0};
+
+  if (radius == 0U) return 1U;
+  command.type = UI_COMMAND_FILL_CIRCLE;
+  command.x = center_x;
+  command.y = center_y;
+  command.width = radius;
+  command.color1 = color;
+  command.flat_bg = 0U; /* 页面统一渐变背景。 */
+  return UI_QueuePush(&command);
+}
+
+/**
+ * @brief  入队详情页圆角矩形描边（充电时长框、协议框），框内外使用页面渐变背景。
+ * @retval 1 表示命令已接受，0 表示队列满。
+ */
+uint8_t UI_DrawDetailRoundRect(int16_t x, int16_t y, uint16_t width,
+                               uint16_t height, uint16_t radius,
+                               uint16_t thickness, uint16_t color)
+{
+  UI_DrawCommand command = {0};
+
+  if ((width == 0U) || (height == 0U)) return 1U;
+  if (thickness == 0U) thickness = 1U;
+  command.type = UI_COMMAND_ROUND_RECT;
+  command.x = x;
+  command.y = y;
+  command.width = width;
+  command.height = height;
+  command.color1 = color;
+  command.source_x = (uint8_t)((radius > 255U) ? 255U : radius);
+  command.option1 = (uint8_t)((thickness > 255U) ? 255U : thickness);
+  command.flat_bg = 0U;
+  return UI_QueuePush(&command);
+}
+
+/**
+ * @brief  入队详情页功率圆环：整圈橙色底 + 从 3 点钟顺时针增长的白色功率弧。
+ * @param  percent 实际输出功率占该口最大功率的百分比，0~100。
+ * @param  ring_color 整圈橙色底颜色。
+ * @param  arc_color  白色功率弧颜色。
+ * @retval 1 表示命令已接受，0 表示队列满。
+ * @note   白色弧满量程 210 度，与「分组 10」设计稿一致；环外与中心孔使用页面渐变背景。
+ */
+uint8_t UI_DrawDetailRing(int16_t center_x, int16_t center_y,
+                          uint16_t outer_radius, uint16_t inner_radius,
+                          uint8_t percent, uint16_t ring_color,
+                          uint16_t arc_color)
+{
+  UI_DrawCommand command = {0};
+
+  if ((outer_radius == 0U) || (inner_radius >= outer_radius)) return 1U;
+  if (percent > 100U) percent = 100U;
+  command.type = UI_COMMAND_DETAIL_RING;
+  command.x = center_x;
+  command.y = center_y;
+  command.width = outer_radius;
+  command.height = inner_radius;
+  command.color1 = ring_color;
+  command.color2 = arc_color;
+  command.option1 = percent;
+  command.flat_bg = 0U;
+  return UI_QueuePush(&command);
+}
+
+/**
+ * @brief  入队详情页仅白色功率弧带刷新命令：只改写弧带像素，圆心数字与橙色底环完全不动。
+ * @param  center_x,center_y 圆环圆心屏幕坐标。
+ * @param  outer_radius      橙色底环外半径，白色弧带为 (outer_radius-8)..(outer_radius-4)。
+ * @param  percent           实际输出功率占比 0..100，决定 3 点钟顺时针弧长（满量程 210 度）。
+ * @param  ring_color        弧带中未点亮部分恢复的橙色底环颜色。
+ * @param  arc_color         点亮的白色弧颜色。
+ * @retval 1 表示命令已接受，0 表示队列满。
+ */
+uint8_t UI_DrawDetailArc(int16_t center_x, int16_t center_y,
+                         uint16_t outer_radius, uint8_t percent,
+                         uint16_t ring_color, uint16_t arc_color)
+{
+  UI_DrawCommand command = {0};
+
+  if ((outer_radius < 9U) || (percent > 100U)) return 1U;
+  command.type = UI_COMMAND_DETAIL_ARC;
+  command.x = center_x;
+  command.y = center_y;
+  command.width = outer_radius;
+  command.option1 = percent;
+  command.color1 = ring_color;
+  command.color2 = arc_color;
+  return UI_QueuePush(&command);
+}
+
+/**
  * @brief  判断屏幕像素是否落在圆角矩形描边带内，判据与 UI_COMMAND_ROUND_RECT 完全一致。
  * @param  px,py 屏幕绝对坐标。
  * @param  command 仅描边带命令，参数保存在通用字段中。
@@ -1132,6 +1258,101 @@ static HAL_StatusTypeDef UI_DrawRoundRectEdgeCommand(const UI_DrawCommand *comma
 }
 
 /**
+ * @brief  判断像素是否属于详情页白色功率弧带，并返回该像素应写的颜色。
+ * @param  px,py    屏幕绝对坐标。
+ * @param  command  当前队头仅弧带命令。
+ * @param  color    命中的像素颜色输出（白色弧或橙色底环）。
+ * @retval 1 表示像素落在弧带内需要改写，0 表示弧带外必须保持原样。
+ * @note   几何判据与 UI_COMMAND_DETAIL_RING 的白色弧完全一致，保证局部刷新无接缝。
+ */
+static uint8_t UI_DetailArcPixelColor(int32_t px, int32_t py,
+                                      const UI_DrawCommand *command,
+                                      uint16_t *color)
+{
+  int32_t dx = px - command->x;
+  int32_t dy = py - command->y;
+  uint32_t distance_squared = (uint32_t)(dx * dx + dy * dy);
+  uint32_t arc_outer = command->width - 4U;
+  uint32_t arc_inner = command->width - 8U;
+  uint32_t arc_threshold;
+
+  if ((distance_squared > (arc_outer * arc_outer)) ||
+      (distance_squared < (arc_inner * arc_inner)))
+  {
+    return 0U; /* 弧带外一个字节都不改写。 */
+  }
+
+  /* 满量程 210 度 = 4096 * 210 / 360 = 2390，与整圈绘制保持同一算法。 */
+  arc_threshold = ((uint32_t)command->option1 * 2390U) / 100U;
+  if (arc_threshold > 0U)
+  {
+    uint32_t pos = UI_RingPosition(dx, dy); /* 0=12点，顺时针 0~4095。 */
+    uint32_t rel = (pos >= 1024U) ? (pos - 1024U) : (pos + 4096U - 1024U); /* 0=3点。 */
+    if (rel < arc_threshold)
+    {
+      *color = command->color2; /* 点亮：白色实际功率弧。 */
+      return 1U;
+    }
+  }
+  *color = command->color1; /* 熄灭：恢复橙色底环色。 */
+  return 1U;
+}
+
+/**
+ * @brief  按行分段发送详情页功率弧带，非弧带像素一个字节都不改写。
+ * @param  command 当前队头仅弧带命令。
+ * @retval HAL_OK 表示全部弧带像素发送完成，其他值表示 SPI/窗口错误。
+ * @note   圆心最大功率数字、橙色底环其余区域与渐变背景完全保留，不会因功率变化整圈重绘。
+ */
+static HAL_StatusTypeDef UI_DrawDetailArcCommand(const UI_DrawCommand *command)
+{
+  /* 逐行推进到裁剪区域末尾，s_next_y 由 UI_PrepareCommand() 初始化。 */
+  while (s_next_y <= s_active_area.y2)
+  {
+    int16_t py = s_next_y;          /* 当前屏幕行。 */
+    int32_t px = s_active_area.x1;  /* 当前行扫描列。 */
+
+    while (px <= s_active_area.x2)
+    {
+      int32_t seg_start;            /* 当前连续弧带段起点 X。 */
+      uint16_t seg_len;             /* 当前连续弧带段像素数。 */
+      uint16_t color = 0U;          /* 本段像素颜色（同一段内连续变化时分多段）。 */
+      HAL_StatusTypeDef status;     /* 开窗与像素发送结果。 */
+
+      /* 跳过弧带外像素，圆心数字与橙色环其余部分完全不动。 */
+      while (px <= s_active_area.x2)
+      {
+        if (UI_DetailArcPixelColor(px, py, command, &color) != 0U) break;
+        px++;
+      }
+      if (px > s_active_area.x2) break; /* 本行已无弧带像素。 */
+
+      /* 收集同色连续弧带段；弧带每行最多 2 段，宽度远小于行缓冲容量。 */
+      seg_start = px;
+      seg_len = 0U;
+      while ((px <= s_active_area.x2) &&
+             (UI_DetailArcPixelColor(px, py, command, &color) != 0U) &&
+             (seg_len == 0U || color == s_line_buf[seg_len - 1U]))
+      {
+        s_line_buf[seg_len] = color;
+        seg_len++;
+        px++;
+      }
+
+      /* 只为这一段弧带开单行窗口，发送后立即释放 CS。 */
+      status = lcd_draw_area_begin((uint16_t)seg_start, (uint16_t)py,
+                                   (uint16_t)(px - 1), (uint16_t)py);
+      if (status != HAL_OK) return status;
+      status = lcd_write_pixels_blocking(s_line_buf, seg_len);
+      lcd_draw_area_end();
+      if (status != HAL_OK) return status;
+    }
+    s_next_y++;
+  }
+  return HAL_OK;
+}
+
+/**
  * @brief  为队头命令计算可见区域并初始化续绘行号。
  * @param  无。
  * @retval 1 表示命令已可逐行生成，0 表示无效或完全不可见，可直接出队。
@@ -1146,8 +1367,7 @@ static uint8_t UI_PrepareCommand(void)
   {
     case UI_COMMAND_FILL_RECT:
     case UI_COMMAND_GRADIENT_RECT:
-    case UI_COMMAND_ACTIVITY_BAR:
-      /* 这三类命令直接保存输出矩形。 */
+      /* 这两类命令直接保存输出矩形。 */
       visible = UI_ClipRect(command->x, command->y, command->width,
                             command->height, &s_active_area);
       break;
@@ -1180,12 +1400,22 @@ static uint8_t UI_PrepareCommand(void)
       }
       break;
 
+    case UI_COMMAND_DETAIL_RING:
     case UI_COMMAND_POWER_RING:
       /* 圆环外接正方形边长为 2*外半径+1，裁剪后仍保留圆心参数。 */
       visible = UI_ClipRect((int16_t)(command->x - command->width),
                             (int16_t)(command->y - command->width),
                             (uint16_t)(command->width * 2U + 1U),
                             (uint16_t)(command->width * 2U + 1U),
+                            &s_active_area);
+      break;
+
+    case UI_COMMAND_DETAIL_ARC:
+      /* 仅弧带外接正方形，白色弧外半径 = 外半径 - 4。 */
+      visible = UI_ClipRect((int16_t)(command->x - (command->width - 4U)),
+                            (int16_t)(command->y - (command->width - 4U)),
+                            (uint16_t)((command->width - 4U) * 2U + 1U),
+                            (uint16_t)((command->width - 4U) * 2U + 1U),
                             &s_active_area);
       break;
 
@@ -1316,11 +1546,27 @@ static void UI_GenerateLine(const UI_DrawCommand *command, uint16_t *buffer)
 
       for (column = 0U; column < draw_width; column++)
       {
-        uint8_t packed = source_row[source_x >> 1]; /* 直接读取当前源行，不再重复计算行偏移。 */
-        uint8_t index = ((source_x & 1U) == 0U) ?
-                        (uint8_t)(packed >> 4) : (uint8_t)(packed & 0x0FU);
+        uint8_t index;
+        /* option1=3 时按 1 位二值解包（bit7 为最左像素），其余按 4 位索引解包。 */
+        if (command->option1 == 3U)
+        {
+          uint8_t bits = source_row[source_x >> 3]; /* 每字节 8 像素，直接读当前源行。 */
+          index = (uint8_t)((bits >> (7U - (source_x & 7U))) & 1U);
+        }
+        else
+        {
+          uint8_t packed = source_row[source_x >> 1]; /* 4 位索引：每字节 2 像素。 */
+          index = ((source_x & 1U) == 0U) ?
+                  (uint8_t)(packed >> 4) : (uint8_t)(packed & 0x0FU);
+        }
+        /* option1 非 0 时透明像素按屏幕坐标取页面渐变背景，否则用纯色背景；
+         * option1>=2 时非透明笔画统一使用 color2 前景色，便于中文位图复用灰度/警示色。 */
+        uint16_t background = (command->option1 != 0U) ?
+                              UI_GradientColorAt((int16_t)(s_active_area.x1 + column),
+                                                 s_next_y) : command->color1;
         buffer[column] = (index == image->transparent) ?
-                         command->color1 : image->palette[index];
+                         background : ((command->option1 >= 2U) ?
+                                       command->color2 : image->palette[index]);
 
         /* floor((x+1)*源宽/目标宽) 等价于累加源宽后按目标宽进位，无逐像素除法。 */
         source_fraction += command->source_width;
@@ -1364,9 +1610,10 @@ static void UI_GenerateLine(const UI_DrawCommand *command, uint16_t *buffer)
         int32_t px = (int32_t)s_active_area.x1 + column;
         int32_t dx = px - command->x;
         uint32_t distance_squared = (uint32_t)(dx * dx + dy * dy);
-        /* source_x 非 0 时环外与中心孔逐像素取抖动渐变背景，否则使用纯色背景。 */
-        uint16_t color = (command->source_x != 0U) ?
-                         UI_GradientColorAt((int16_t)px, s_next_y) : command->color3;
+        /* flat_bg 非 0 时环外与中心孔用纯黑；否则按 source_x 选渐变或纯色背景。 */
+        uint16_t color = (command->flat_bg != 0U) ? 0x0000U :
+                         ((command->source_x != 0U) ?
+                          UI_GradientColorAt((int16_t)px, s_next_y) : command->color3);
 
         /* 半径平方筛选环带，再按整数角度决定活动色或轨道色。 */
         if ((distance_squared <= outer_squared) && (distance_squared >= inner_squared))
@@ -1385,25 +1632,54 @@ static void UI_GenerateLine(const UI_DrawCommand *command, uint16_t *buffer)
       break;
     }
 
-    case UI_COMMAND_ACTIVITY_BAR:
+    case UI_COMMAND_DETAIL_RING:
     {
-      uint16_t segment_width = command->width / 3U; /* 活动色块约为总宽三分之一。 */
-      uint16_t travel; /* 色块从左侧外部走到右侧外部的总行程。 */
-      int32_t segment_x = 0; /* 非活动状态保留 0，但下面的活动条件会禁止显示。 */
+      /* 详情页功率圆环：整圈橙色底 + 嵌在环带中央的白色功率弧，环外与中心孔为页面渐变背景。
+       * 白色弧起点为 3 点钟方向（UI_RingPosition 的 1024），顺时针最多 210 度：
+       * 与「分组 10」设计稿一致，弧长正比于本口实际输出功率 / 最大功率。 */
+      int32_t dy = (int32_t)s_next_y - command->y; /* 当前行相对圆心的 Y。 */
+      uint32_t outer = command->width;             /* 橙色外半径。 */
+      uint32_t inner = command->height;            /* 橙色内半径（中心孔）。 */
+      uint32_t outer_squared;                      /* 橙色外半径平方。 */
+      uint32_t inner_squared;                      /* 橙色内半径平方。 */
+      uint32_t arc_outer_squared;                  /* 白色弧外半径平方。 */
+      uint32_t arc_inner_squared;                  /* 白色弧内半径平方。 */
+      uint32_t arc_threshold;                      /* 百分比对应的白色弧角度阈值。 */
 
-      if (segment_width == 0U) segment_width = 1U;
-      travel = command->width + segment_width;
-      if (command->option1 != 0U)
-      {
-        segment_x = (int32_t)(command->source_width % travel) - segment_width;
-      }
+      if (outer < 9U) outer = 9U;                  /* 保证白色弧带宽至少 1 像素。 */
+      if (inner >= outer) inner = outer - 1U;
+      outer_squared = outer * outer;
+      inner_squared = inner * inner;
+      arc_outer_squared = (outer - 4U) * (outer - 4U);
+      arc_inner_squared = (outer - 8U) * (outer - 8U);
+      /* 满量程 210 度 = 4096 * 210 / 360 = 2390。 */
+      arc_threshold = ((uint32_t)command->option1 * 2390U) / 100U;
 
       for (column = 0U; column < draw_width; column++)
       {
-        int32_t relative_x = (int32_t)(s_active_area.x1 + column) - command->x;
-        uint16_t color = command->color2;
-        if ((command->option1 != 0U) && (relative_x >= segment_x) &&
-            (relative_x < (segment_x + segment_width))) color = command->color1;
+        int32_t px = (int32_t)s_active_area.x1 + column;
+        int32_t dx = px - command->x;
+        uint32_t distance_squared = (uint32_t)(dx * dx + dy * dy);
+        uint16_t color = UI_BackgroundColorAt((int16_t)px, s_next_y,
+                                              command->flat_bg); /* 环外与中心孔跟随页面背景。 */
+
+        /* 先画整圈橙色环带。 */
+        if ((distance_squared <= outer_squared) && (distance_squared >= inner_squared))
+        {
+          color = command->color1;
+        }
+        /* 再按实际功率比例叠加白色功率弧。 */
+        if ((distance_squared <= arc_outer_squared) &&
+            (distance_squared >= arc_inner_squared) &&
+            (arc_threshold > 0U))
+        {
+          uint32_t pos = UI_RingPosition(dx, dy); /* 0=12点，顺时针 0~4095。 */
+          uint32_t rel = (pos >= 1024U) ? (pos - 1024U) : (pos + 4096U - 1024U); /* 0=3点。 */
+          if (rel < arc_threshold)
+          {
+            color = command->color2;
+          }
+        }
         buffer[column] = color;
       }
       break;
@@ -1419,7 +1695,8 @@ static void UI_GenerateLine(const UI_DrawCommand *command, uint16_t *buffer)
       {
         int32_t px = (int32_t)s_active_area.x1 + column;
         int32_t dx = px - command->x;
-        uint16_t color = UI_GradientColorAt((int16_t)px, s_next_y); /* 圆外逐像素渐变背景。 */
+        uint16_t color = UI_BackgroundColorAt((int16_t)px, s_next_y,
+                                              command->flat_bg); /* 圆外背景。 */
         if ((uint32_t)(dx * dx + dy * dy) <= radius_squared) color = command->color1;
         buffer[column] = color;
       }
@@ -1490,7 +1767,8 @@ static void UI_GenerateLine(const UI_DrawCommand *command, uint16_t *buffer)
       {
         int32_t px = (int32_t)s_active_area.x1 + column;
         int32_t py = (int32_t)s_next_y;
-        uint16_t color = UI_GradientColorAt((int16_t)px, s_next_y); /* 框外和框内逐像素渐变。 */
+        uint16_t color = UI_BackgroundColorAt((int16_t)px, s_next_y,
+                                              command->flat_bg); /* 框外和框内背景。 */
 
         /* 先落在外轮廓内，再排除内缩区域，剩下的一圈就是描边带。 */
         if (UI_RoundRectInside(px, py, command->x, command->y, (int32_t)command->width,
@@ -1573,10 +1851,12 @@ void UI_DrawProcess(void)
       continue;
     }
 
-    /* 仅描边带命令按行分段开窗，只改写描边像素，框内文字和背景完全不动。 */
-    if (command->type == UI_COMMAND_ROUND_RECT_EDGE)
+    /* 仅描边带/功率弧带命令按行分段开窗，只改写带内像素，其他区域完全不动。 */
+    if ((command->type == UI_COMMAND_ROUND_RECT_EDGE) ||
+        (command->type == UI_COMMAND_DETAIL_ARC))
     {
-      status = UI_DrawRoundRectEdgeCommand(command);
+      status = (command->type == UI_COMMAND_ROUND_RECT_EDGE) ?
+               UI_DrawRoundRectEdgeCommand(command) : UI_DrawDetailArcCommand(command);
       if (status != HAL_OK)
       {
         APP_LOG_ERROR("[DRAW] edge failed, type=%u row=%d hal=%u\r\n",
